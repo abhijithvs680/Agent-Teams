@@ -1,0 +1,598 @@
+"""Teams HTTP API under /api/teams. Each screen is one request and one query; live changes come through the
+/api/teams/events stream, so the page never polls."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from .. import auth, records
+from ..tools import mcp_client, packs, registry
+from . import events, permissions, runs, store
+
+log = logging.getLogger("agent_teams.api")
+
+
+class CreateIn(BaseModel):
+    goal: str = Field(default="", max_length=8000)
+    mode: Literal["auto", "manual"] = "auto"  # changed later in the workspace's settings
+    attachment_ids: list[str] = Field(default_factory=list, max_length=5)
+
+
+class WorkspaceIn(BaseModel):
+    title: str | None = Field(default=None, max_length=80)
+    mode: Literal["auto", "manual"] | None = None
+    max_runs: int | None = Field(default=None, ge=1, le=store.MAX_RUNS_LIMIT)
+    paused: bool | None = None
+    remote: bool | None = None  # Remote control (WhatsApp) for this workspace; needs a linked phone
+
+
+class MessageIn(BaseModel):
+    text: str = Field(default="", max_length=20000)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=5)
+
+
+FILES_ONLY = "Read the attached files: they describe the goal."
+
+
+class MemberIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    role: str = Field(default="", max_length=300)
+    instructions: str = Field(default="", max_length=4000)
+    model: str = ""
+    groups: list[str] = Field(default_factory=lambda: ["read"])
+
+
+class MemberPatch(BaseModel):
+    role: str | None = Field(default=None, max_length=300)
+    instructions: str | None = Field(default=None, max_length=4000)
+    model: str | None = None
+    groups: list[str] | None = None
+
+
+class TaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    expected_output: str = ""
+    acceptance: list[str] = Field(default_factory=list)
+    assignee_id: int | None = None
+    depends_on: list[int] = Field(default_factory=list)
+    parent_id: int | None = None
+    priority: int = 2
+
+
+class TaskPatch(BaseModel):
+    status: str | None = None
+    assignee_id: int | None = None
+    unassign: bool = False
+    depends_on: list[int] | None = None
+
+
+class DecideIn(BaseModel):
+    approve: bool | None = None
+    note: str = Field(default="", max_length=2000)
+    answers: dict[str, str] | None = None
+    add: list[MemberIn] | None = None  # a team card's members as the user edited them
+    fields: list[dict] | None = None  # a record set card's fields as the user edited them
+    name: str | None = Field(default=None, max_length=80)
+
+
+class ToolsIn(BaseModel):
+    server_ids: list[int] = Field(default_factory=list, max_length=50)
+
+
+HOOKS: dict = {}  # main.py's hooks, set by make_router; used by the shared functions below and remote.py
+
+
+def profile_ok(name: str, fallback: str) -> str:
+    return name if name in HOOKS["profiles"] else fallback
+
+
+async def user_message(ws: dict, lead: dict, text: str, files: list[dict], via: str = "") -> dict:
+    """The user's message in the conversation, and a run for the Leader that carries the files.
+    `via` names where it came from when not the page ("WhatsApp")."""
+    ref = {"attachments": [{k: f[k] for k in ("id", "name", "kind")} for f in files]} if files else None
+    if via:
+        ref = {**(ref or {}), "via": via}
+    msg = await store.post(ws["id"], "you", "user", text, ref, touch=True)
+    if files:
+        await HOOKS["link"]([f["id"] for f in files], lead["thread_id"])  # kept as long as the Leader's session
+    await runs.enqueue(ws, lead, "chat", text, files=[f["id"] for f in files] or None)
+    return msg
+
+
+async def stop_workspace(ws: dict, by: str = "you") -> list[str]:
+    """Stop everything at once: every member's running turn ends now, and nothing new starts until
+    start_workspace. Queued work and open cards stay as they are. Returns who was stopped."""
+    await store.update_workspace(ws["id"], paused=True)
+    stopped = []
+    for m in await store.members(ws["id"], active=False):
+        run = HOOKS["running"](m["thread_id"])
+        if run and run.task and not run.task.done():
+            run.task.cancel()
+            stopped.append(m["name"])
+    await store.event(ws["id"], "workspace", "stopped all work" + (f" ({', '.join(stopped)})" if stopped else ""), by)
+    runs.publish_ws(ws, "workspace")
+    return stopped
+
+
+async def start_workspace(ws: dict, by: str = "you") -> int:
+    """Start again after stop_workspace: queued work runs, tasks whose turn was stopped start over from their
+    member's last saved step, and the Leader is told. Returns how many tasks were started again."""
+    await store.update_workspace(ws["id"], paused=False)
+    again = await store.rows(
+        "UPDATE team_tasks t SET status='ready' WHERE t.workspace_id=? AND t.status IN ('in_progress', 'ready')"
+        " AND t.assignee_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM team_runs r WHERE r.task_id=t.id AND r.status"
+        " IN ('queued', 'running', 'waiting')) RETURNING *", (ws["id"],))
+    for t in again:
+        m = await store.member(t["assignee_id"])
+        if not m["removed_at"]:
+            await runs.enqueue(ws, m, "task", task_id=t["id"])
+    await store.event(ws["id"], "workspace", "started work again", by)
+    await runs.notify_lead(ws, "The user stopped all work and has now started it again"
+                           + (f"; {len(again)} task(s) whose turn was stopped start over" if again else "")
+                           + ". Check where things stand and continue.")
+    runs.publish_ws(ws, "workspace")
+    runs.poke()
+    return len(again)
+
+
+async def decide_card(ctx, ws: dict, a: dict, *, approve: bool | None = None, note: str = "",
+                      answers: dict[str, str] | None = None, add: list[dict] | None = None, via: str = "",
+                      fields: list[dict] | None = None, name: str | None = None) -> str:
+    """Answer an open card, from the page or from WhatsApp (`via`); returns what was done ("approved",
+    "rejected" or "answered"). A card that does not take this answer raises store.Refused; resuming a member's
+    conversation can raise HTTPException."""
+    if a["status"] != "open":
+        raise store.Refused("This card was already answered.")
+    kind, d = a["kind"], a["detail"]
+    workspace_id = ws["id"]
+    if kind in ("approval", "clarification"):
+        m = await store.member(a["member_id"], workspace_id)
+        if kind == "clarification":
+            if not answers:
+                raise store.Refused("Answer each question before continuing.")
+            decision = {"answers": answers}
+        else:
+            if approve is None:
+                raise store.Refused("Approve or reject.")
+            decision = {"approved": approve, "feedback": note, "by": f"you via {via}" if via else "you"}
+        await HOOKS["resume"](ctx, m["thread_id"], decision)
+        return "answered" if kind == "clarification" else "approved" if approve else "rejected"
+    if approve is None:
+        raise store.Refused("Approve or reject.")
+    if kind == "records" and approve:  # checked before the card closes: a bad edit leaves the card open
+        plan = {**d, **({"fields": records.clean_fields(fields)} if fields is not None else {}),
+                **({"name": name.strip()} if name and name.strip() else {})}
+        if await store.one("SELECT 1 AS x FROM record_sets WHERE workspace_id=? AND slug=? AND archived_at IS NULL",
+                           (workspace_id, records.slugify(plan["name"]))):
+            raise store.Refused(f"There is already a record set named {plan['name']!r}; change the name.")
+    if not await store.close_approval(a["id"], "approved" if approve else "rejected", note,
+                                      by=f"you via {via}" if via else "you"):
+        raise store.Refused("This card was already answered.")
+    note_text = f" Their note: {note}" if note.strip() else ""
+    verdict = "approved" if approve else "rejected"
+    if kind == "team":
+        outcome = await _apply_team(ws, d, add) if approve else "nothing changed"
+        await runs.notify_lead(ws, f"The user {verdict} your team proposal: {outcome}.{note_text}"
+                               + (" Now plan the work as tasks for the team." if approve else ""))
+    elif kind == "context":
+        await store.decide_context(workspace_id, d["part"], d["version"], approve)
+        await runs.notify_lead(ws, f"The user {verdict} {d['part']} v{d['version']}.{note_text}")
+    elif kind == "artifact":
+        await store.set_artifact_status(workspace_id, d["key"], d["version"], verdict)
+        await runs.notify_lead(ws, f"The user {verdict} the artifact {d['key']} v{d['version']}.{note_text}")
+    elif kind == "decision":
+        await store.run("UPDATE team_decisions SET status=? WHERE id=?",
+                        ("accepted" if approve else "rejected", d["decision_id"]))
+        await runs.notify_lead(ws, f"The user {verdict} the decision: {a['summary']}.{note_text}")
+    elif kind == "records":
+        if approve:
+            s = await records.create_set(workspace_id, plan["name"], plan["fields"], a["requested_by"],
+                                         plan.get("description", ""), plan.get("key_field"))
+            runs.publish_ws(ws, "records", set=s["slug"])
+            await runs.notify_lead(ws, f"The user approved the record set {s['slug']} with fields "
+                                       f"{', '.join(f['name'] + ' (' + f['type'] + ')' for f in s['fields'])}.{note_text}"
+                                       " Tell the members who save results to use it.")
+        else:
+            await runs.notify_lead(ws, f"The user rejected the record set {d['name']}.{note_text}")
+    elif kind == "change":
+        await runs.notify_lead(ws, f"The user {verdict} the change: {d['change']}.{note_text}"
+                               + (" Replan now: update or cancel the affected tasks and add new ones."
+                                  if approve else ""))
+    line = await store.post(workspace_id, "you", "note", f"You {verdict}{' via ' + via if via else ''}: {a['summary']}"
+                            + (f" · {note}" if note_text else ""), {"approval": a["id"]})
+    runs.publish_ws(ws, "message", message=line)
+    runs.publish_ws(ws, "approvals")
+    return verdict
+
+
+async def _apply_team(ws: dict, d: dict, add: list[dict] | None) -> str:
+    plan = add if add is not None else d.get("add", [])
+    added, removed = [], []
+    for item in plan:
+        try:
+            m = await store.add_member(ws, item["name"], item.get("role", ""),
+                                       profile_ok(item.get("model", ""), HOOKS["default_profile"]),
+                                       permissions.clean_groups(item.get("groups")),
+                                       instructions=item.get("instructions", ""), origin="proposed by Leader")
+            added.append(f"{m['name']} ({m['role']})")
+        except store.Refused as e:
+            added.append(f"not {item.get('name')}: {e}")
+    for name in d.get("remove", []):
+        try:
+            m = await store.member_named(ws["id"], name)
+            if not m["is_lead"]:
+                await store.remove_member(m["id"])
+                removed.append(m["name"])
+        except store.Refused:
+            pass
+    runs.publish_ws(ws, "member")
+    return "; ".join(filter(None, [f"added {', '.join(added)}" if added else "",
+                                   f"removed {', '.join(removed)}" if removed else ""])) or "no change"
+
+
+def make_router(hooks: dict) -> APIRouter:
+    r = APIRouter(prefix="/api/teams")
+    HOOKS.update(hooks)
+
+    async def who(request: Request) -> auth.Identity:
+        return await auth.require(request)
+
+    async def mine(request: Request, workspace_id: str):
+        ctx = await who(request)
+        try:
+            ws = await store.workspace(workspace_id, ctx.uid)
+        except LookupError:
+            raise HTTPException(404, "Workspace not found")
+        return ctx, ws
+
+    def refused(e: Exception) -> HTTPException:
+        return HTTPException(400, str(e))
+
+    # ---------------------------------------------------------------- reads
+
+    @r.get("/meta")
+    async def meta(request: Request):
+        await who(request)
+        return {"groups": [{"id": g, "label": permissions.GROUP_LABEL[g], "hint": permissions.GROUP_HINT[g]}
+                           for g in permissions.GROUPS],
+                "roles": [{"name": n, "role": v[0], "groups": v[1]} for n, v in permissions.ROLE_IDEAS.items()],
+                "stages": [{"id": s, "label": store.STAGE_LABEL[s]} for s in store.STAGES],
+                "profiles": [{"id": p, "label": hooks["profile_label"](p)} for p in hooks["profiles"]],
+                "default_profile": hooks["default_profile"], "small_profile": hooks["small_profile"],
+                "max_runs": store.MAX_RUNS_LIMIT, "record_types": records.TYPES,
+                "servers": [{"id": x["id"], "name": x["name"], "enabled": x["enabled"], "tools": len(x["tools"])}
+                            for x in await mcp_client.servers()]}
+    @r.get("/workspaces")
+    async def listing(request: Request):
+        ctx = await who(request)
+        return await store.listing(ctx.uid)
+
+    @r.get("/workspaces/{workspace_id}")
+    async def view(workspace_id: str, request: Request):
+        ctx = await who(request)
+        out = await store.workspace_view(workspace_id, ctx.uid)
+        if not out:
+            raise HTTPException(404, "Workspace not found")
+        live = {m["id"] for m in out["members"] if hooks["running"](m["thread_id"])}
+        for m in out["members"]:
+            m["live"] = m["id"] in live
+        return out
+
+    @r.get("/events")
+    async def stream(request: Request):
+        ctx = await who(request)
+        return StreamingResponse(events.stream(ctx.uid),
+                                 media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @r.get("/workspaces/{workspace_id}/messages")
+    async def older(workspace_id: str, request: Request, before: int | None = None, task_id: int | None = None):
+        await mine(request, workspace_id)
+        return await store.messages(workspace_id, before=before, task_id=task_id)
+
+    @r.get("/workspaces/{workspace_id}/tasks/{task_id}")
+    async def task_detail(workspace_id: str, task_id: int, request: Request):
+        await mine(request, workspace_id)
+        try:
+            t = await store.task(task_id, workspace_id)
+        except store.Refused as e:
+            raise HTTPException(404, str(e))
+        t["comments"] = await store.messages(workspace_id, task_id=task_id, limit=50)
+        t["runs"] = await store.rows("SELECT id, member_id, status, attempt, tokens, steps, error, started, ended, thread_id"
+                                     " FROM team_runs WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,))
+        t["subtasks"] = await store.rows("SELECT id, num, title, status, assignee_id FROM team_tasks WHERE parent_id=?"
+                                         " ORDER BY id", (task_id,))
+        return t
+
+    @r.get("/workspaces/{workspace_id}/artifacts/{key}")
+    async def artifact(workspace_id: str, key: str, request: Request):
+        await mine(request, workspace_id)
+        return await store.artifact_versions(workspace_id, key)
+
+    @r.get("/workspaces/{workspace_id}/activity")
+    async def activity(workspace_id: str, request: Request, member: str | None = None, type: str | None = None,
+                       before: int | None = None):
+        await mine(request, workspace_id)
+        return await store.activity(workspace_id, member, type, before=before)
+
+    @r.get("/workspaces/{workspace_id}/runs/{run_id}")
+    async def run_detail(workspace_id: str, run_id: int, request: Request):
+        await mine(request, workspace_id)
+        row = await store.one("SELECT * FROM team_runs WHERE id=? AND workspace_id=?", (run_id, workspace_id))
+        if not row:
+            raise HTTPException(404, "Run not found")
+        row.pop("input", None)
+        return row
+
+    @r.get("/workspaces/{workspace_id}/actions")
+    async def actions(workspace_id: str, request: Request, member_id: int | None = None, before: int | None = None,
+                      limit: int = 100):
+        """One page of the action log, newest first: every call of a tool that acts outside this app."""
+        await mine(request, workspace_id)
+        return await store.actions(workspace_id, member_id, before, limit)
+
+    @r.get("/workspaces/{workspace_id}/tools")
+    async def tools(workspace_id: str, request: Request):
+        """The tools this workspace's members can be given: built-in, tool packs that are on, and the connected
+        MCP servers' tools; with the servers attached to it."""
+        await mine(request, workspace_id)
+        on = await packs.enabled()
+        static = [e for e in registry.STATIC.values()
+                  if not e.source.startswith("pack:") or e.source.split(":", 1)[1] in on]
+        return {"servers": await mcp_client.attached(workspace_id),
+                "tools": registry.catalog([*static, *await mcp_client.for_workspace(workspace_id)])}
+
+    @r.put("/workspaces/{workspace_id}/tools")
+    async def set_tools(workspace_id: str, body: ToolsIn, request: Request):
+        _, ws = await mine(request, workspace_id)
+        await mcp_client.attach(workspace_id, body.server_ids)
+        names = [x["name"] for x in await mcp_client.servers() if x["id"] in body.server_ids]
+        await store.event(workspace_id, "tools", "connected tools: " + (", ".join(names) or "none"), "you")
+        await runs.notify_lead(ws, "The user changed the workspace's connected tools: " + (", ".join(names) or "none")
+                               + ". Members with the read or act group can use them.")
+        runs.publish_ws(ws, "workspace")
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- workspaces
+
+    @r.post("/workspaces", status_code=201)
+    async def create(body: CreateIn, request: Request):
+        ctx = await who(request)
+        files = await attached(ctx.uid, body.attachment_ids)
+        goal = body.goal.strip() or (files and FILES_ONLY)
+        if not goal:
+            raise HTTPException(422, "Describe the goal or attach a file.")
+        ws = await store.create_workspace(ctx.uid, goal, body.mode)
+        lead = await store.add_member(ws, "Leader", "Team leader: plans, assigns and reports", hooks["default_profile"],
+                                      permissions.LEAD_GROUPS, origin="workspace", is_lead=True)
+        msg = await user_message(ws, lead, goal, files)
+        asyncio.create_task(_name(ws, goal if body.goal.strip() else _named_from(files)))  # the Leader's title arrives a moment later, through the stream
+        runs.publish_ws(ws, "workspace")
+        return {"id": ws["id"], "title": ws["title"], "message": msg}
+
+    async def attached(uid: int, ids: list[str]) -> list[dict]:
+        return await hooks["files"](uid, ids) if ids else []
+
+    def _named_from(files: list[dict]) -> str:
+        """A goal given only as files is named from their start."""
+        text = "\n".join(f["content"][:1500] for f in files if f["kind"] == "text")
+        return text or ", ".join(f["name"] for f in files)
+
+    async def _name(ws: dict, goal: str) -> None:
+        try:
+            title = await hooks["title"](goal)
+            title = re.sub(r"[\"'`*#]", "", title).strip().split("\n")[0][:60]
+            if title:
+                await store.run("UPDATE team_workspaces SET title=?, title_by='ai' WHERE id=? AND title_by='goal'",
+                                (title, ws["id"]))
+                await store.run("UPDATE threads SET title=? || ' · ' || (SELECT name FROM team_members m WHERE"
+                                " m.thread_id=threads.id) WHERE team_ws=?", (title, ws["id"]))
+                runs.publish_ws(ws, "workspace")
+        except Exception:
+            log.exception("naming workspace %s failed", ws["id"])
+
+    @r.patch("/workspaces/{workspace_id}")
+    async def patch(workspace_id: str, body: WorkspaceIn, request: Request):
+        _, ws = await mine(request, workspace_id)
+        if body.remote is not None:
+            await hooks["remote_switch"](ws, body.remote)  # refuses when no phone is linked
+        if body.paused is not None and bool(body.paused) != bool(ws["paused"]):
+            await (stop_workspace(ws) if body.paused else start_workspace(ws))
+        await store.update_workspace(workspace_id, title=body.title.strip() if body.title else None,
+                                     title_by="user" if body.title else None, mode=body.mode,
+                                     max_runs=body.max_runs)
+        if body.mode:
+            await store.run("UPDATE threads SET mode=? WHERE team_ws=?", (body.mode, workspace_id))
+        runs.publish_ws(ws, "workspace")
+        runs.poke()
+        return {"ok": True}
+
+    @r.delete("/workspaces/{workspace_id}")
+    async def delete(workspace_id: str, request: Request):
+        _, ws = await mine(request, workspace_id)
+        t = time.time()
+        for m in await store.members(workspace_id, active=False):
+            run = hooks["running"](m["thread_id"])
+            if run and run.task:
+                run.task.cancel()
+        await store.run("UPDATE team_runs SET status='cancelled', ended=? WHERE workspace_id=? AND status IN"
+                        " ('queued', 'waiting')", (t, workspace_id))
+        await store.run("UPDATE team_workspaces SET deleted_at=? WHERE id=?", (t, workspace_id))
+        # The members' sessions go the way of any deleted session: restorable for the grace period, then swept.
+        await store.run("UPDATE threads SET deleted_at=? WHERE team_ws=? AND deleted_at IS NULL", (t, workspace_id))
+        runs.publish_ws(ws, "deleted")
+        return {"ok": True, "restorable_until": t + hooks["grace"]}
+
+    @r.post("/workspaces/{workspace_id}/restore")
+    async def restore(workspace_id: str, request: Request):
+        ctx = await who(request)
+        w = await store.one("UPDATE team_workspaces SET deleted_at=NULL WHERE id=? AND uid=? AND deleted_at > ?"
+                            " RETURNING id, deleted_at", (workspace_id, ctx.uid, time.time() - hooks["grace"]))
+        if not w:
+            raise HTTPException(404, "Nothing to restore (it may be past the grace period).")
+        await store.run("UPDATE threads SET deleted_at=NULL WHERE team_ws=?", (workspace_id,))
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- conversation
+
+    @r.post("/workspaces/{workspace_id}/messages")
+    async def say(workspace_id: str, body: MessageIn, request: Request):
+        _, ws = await mine(request, workspace_id)
+        files = await attached(ws["uid"], body.attachment_ids)
+        text = body.text.strip() or (files and "Read the attached files.")
+        if not text:
+            raise HTTPException(422, "Message is empty.")
+        msg = await user_message(ws, await store.lead_ref(workspace_id), text, files)
+        runs.publish_ws(ws, "message", message=msg)
+        return msg
+
+    @r.post("/workspaces/{workspace_id}/approvals/{approval_id}")
+    async def decide(workspace_id: str, approval_id: int, body: DecideIn, request: Request):
+        ctx, ws = await mine(request, workspace_id)
+        try:
+            a = await store.approval(approval_id, workspace_id)
+            await decide_card(ctx, ws, a, approve=body.approve, note=body.note, answers=body.answers,
+                              add=[m.model_dump() for m in body.add] if body.add is not None else None,
+                              fields=body.fields, name=body.name)
+        except store.Refused as e:
+            raise HTTPException(409 if "already answered" in str(e) else 400, str(e))
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise refused(e)
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- team
+
+    @r.post("/workspaces/{workspace_id}/members", status_code=201)
+    async def add(workspace_id: str, body: MemberIn, request: Request):
+        _, ws = await mine(request, workspace_id)
+        try:
+            m = await store.add_member(ws, body.name, body.role, profile_ok(body.model, hooks["default_profile"]),
+                                       permissions.clean_groups(body.groups), instructions=body.instructions,
+                                       origin="added by you")
+        except store.Refused as e:
+            raise refused(e)
+        await store.event(workspace_id, "member", f"added {m['name']}", "you")
+        await runs.notify_lead(ws, f"The user added a member: {m['name']} ({m['role']}), tool groups "
+                                   f"{', '.join(m['groups'])}. Give it work when it fits.")
+        runs.publish_ws(ws, "member", id=m["id"])
+        return m
+
+    @r.patch("/workspaces/{workspace_id}/members/{member_id}")
+    async def edit(workspace_id: str, member_id: int, body: MemberPatch, request: Request):
+        _, ws = await mine(request, workspace_id)
+        try:
+            m = await store.member(member_id, workspace_id)
+        except store.Refused as e:
+            raise HTTPException(404, str(e))
+        await store.update_member(member_id, role=body.role, instructions=body.instructions,
+                                  profile=profile_ok(body.model, m["profile"]) if body.model else None,
+                                  groups=permissions.clean_groups(body.groups) if body.groups is not None and not m["is_lead"] else None)
+        runs.publish_ws(ws, "member", id=member_id)
+        return {"ok": True}
+
+    @r.delete("/workspaces/{workspace_id}/members/{member_id}")
+    async def remove(workspace_id: str, member_id: int, request: Request):
+        _, ws = await mine(request, workspace_id)
+        m = await store.member(member_id, workspace_id)
+        if m["is_lead"]:
+            raise HTTPException(400, "The Leader stays.")
+        run = hooks["running"](m["thread_id"])
+        if run and run.task:
+            run.task.cancel()
+        await store.run("UPDATE team_runs SET status='cancelled', ended=? WHERE member_id=? AND status IN ('queued', 'waiting')",
+                        (time.time(), member_id))
+        await store.remove_member(member_id)
+        await store.event(workspace_id, "member", f"removed {m['name']}", "you")
+        await runs.notify_lead(ws, f"The user removed {m['name']}. Its unfinished tasks are unassigned.")
+        runs.publish_ws(ws, "member", id=member_id)
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- tasks
+
+    @r.post("/workspaces/{workspace_id}/tasks", status_code=201)
+    async def new_task(workspace_id: str, body: TaskIn, request: Request):
+        _, ws = await mine(request, workspace_id)
+        try:
+            t = await store.create_task(workspace_id, "you", body.title, description=body.description,
+                                        expected_output=body.expected_output, acceptance=body.acceptance,
+                                        assignee_id=body.assignee_id, depends_on=body.depends_on,
+                                        parent_id=body.parent_id, priority=body.priority)
+        except store.Refused as e:
+            raise refused(e)
+        await store.event(workspace_id, "task", f"created #{t['num']} {t['title']}", "you")
+        runs.publish_ws(ws, "task", id=t["id"])
+        await runs.task_ready(ws, t)
+        if not t["assignee_id"]:
+            await runs.notify_lead(ws, f"The user added task #{t['id']} ({t['title']}) without an assignee.")
+        return await store.task(t["id"], workspace_id)
+
+    @r.patch("/workspaces/{workspace_id}/tasks/{task_id}")
+    async def edit_task(workspace_id: str, task_id: int, body: TaskPatch, request: Request):
+        _, ws = await mine(request, workspace_id)
+        try:
+            t = await store.task(task_id, workspace_id)
+            if body.depends_on is not None:
+                await store.set_deps(workspace_id, task_id, body.depends_on)
+            values = {}
+            if body.unassign:
+                values.update(assignee_id=None, status="backlog")
+            elif body.assignee_id:
+                await store.member(body.assignee_id, workspace_id)
+                values.update(assignee_id=body.assignee_id, status="backlog" if t["status"] not in ("done", "cancelled") else t["status"])
+            if body.status:
+                if body.status not in store.TASK_STATUSES:
+                    raise store.Refused("Unknown status")
+                values["status"] = body.status
+            await store.update_task(task_id, **values)
+        except store.Refused as e:
+            raise refused(e)
+        t = await store.task(task_id, workspace_id)
+        if t["status"] in ("done", "cancelled", "blocked"):
+            await runs.task_changed(ws, t, "you")
+        else:
+            runs.publish_ws(ws, "task", id=task_id)
+            await runs.task_ready(ws, t)
+        return t
+
+    @r.post("/workspaces/{workspace_id}/tasks/{task_id}/comments", status_code=201)
+    async def comment(workspace_id: str, task_id: int, body: MessageIn, request: Request):
+        _, ws = await mine(request, workspace_id)
+        await store.task(task_id, workspace_id)
+        msg = await store.post(workspace_id, "you", "comment", body.text.strip(), task_id=task_id)
+        runs.publish_ws(ws, "comment", task_id=task_id, message=msg)
+        return msg
+
+    # ---------------------------------------------------------------- runs
+
+    @r.post("/workspaces/{workspace_id}/runs/{run_id}/cancel")
+    async def cancel(workspace_id: str, run_id: int, request: Request):
+        """Stop a run; its subagents' runs stop with it."""
+        _, ws = await mine(request, workspace_id)
+        row = await store.one("SELECT * FROM team_runs WHERE id=? AND workspace_id=?", (run_id, workspace_id))
+        if not row:
+            raise HTTPException(404, "Run not found")
+        member_ids = [row["member_id"]] + [m["id"] for m in await store.rows(
+            "WITH RECURSIVE kids AS (SELECT id FROM team_members WHERE parent_id=? UNION"
+            " SELECT m.id FROM team_members m JOIN kids k ON m.parent_id=k.id) SELECT id FROM kids", (row["member_id"],))]
+        for mid in member_ids:
+            m = await store.member(mid)
+            run = hooks["running"](m["thread_id"])
+            if run and run.task and (mid != row["member_id"] or row["status"] == "running"):
+                run.task.cancel()
+        await store.run("UPDATE team_runs SET status='cancelled', ended=? WHERE status IN ('queued', 'waiting') AND"
+                        " (id=? OR member_id = ANY(?))", (time.time(), run_id, member_ids[1:] or [-1]))
+        runs.publish_ws(ws, "run", run={"id": run_id, "status": "cancelled"})
+        return {"ok": True}
+
+    return r

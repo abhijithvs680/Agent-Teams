@@ -1,0 +1,28 @@
+/* Views sit in the chat column on the page's own colours. Names the shared display blocks expect, from the page's tokens. */
+.zg { --info: #5b8def; --soft: var(--bubble); --hover: rgba(127,127,127,.08); --chat-font: inherit; --chat-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --chat-rule: var(--line); --chat-fill: var(--bubble); --chat-outline: var(--line-2); --chat-width: 100%;
+  display: block; margin: 10px 0; color: var(--ink); font-size: 14px; line-height: 1.55; max-width: 100%; overflow-x: auto; }
+.zg > div > .openui-card, .zg .openui-card { box-shadow: none; }
+/* Diagram */
+.zg-diagram, .zg-tree { margin: 0; }
+.zg-diagram figcaption, .zg-tree figcaption { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; margin-bottom: 8px; }
+.zg-diagram-area { position: relative; overflow-x: auto; padding: 4px 2px; }
+.zg-diagram-cols { display: flex; gap: 48px; align-items: center; width: max-content; min-width: 100%; justify-content: center; }
+.zg-diagram.down .zg-diagram-cols { flex-direction: column; gap: 40px; width: auto; }
+.zg-diagram-col { display: flex; flex-direction: column; gap: 14px; }
+.zg-diagram.down .zg-diagram-col { flex-direction: row; justify-content: center; flex-wrap: wrap; }
+.zg-node { position: relative; z-index: 1; display: grid; gap: 2px; min-width: 110px; max-width: 200px; padding: 10px 14px; border-radius: 12px;
+  background: var(--panel); border: 1px solid color-mix(in srgb, var(--zc-tone, var(--ink)) 30%, var(--line)); }
+.zg-node strong { font-size: 14px; font-weight: 600; line-height: 1.3; }
+.zg-node span { font-size: 12.5px; color: var(--muted); line-height: 1.35; }
+.zg-node.zc-tone-neutral { border-color: var(--line-2); }
+.zg-diagram-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.zg-diagram-lines path { fill: none; stroke: color-mix(in srgb, var(--ink) 40%, transparent); stroke-width: 1.4; }
+.zg-diagram-lines marker path { fill: color-mix(in srgb, var(--ink) 55%, transparent); stroke: none; }
+.zg-diagram-lines text { font-size: 11px; fill: var(--muted); paint-order: stroke; stroke: var(--panel); stroke-width: 4px; }
+/* Tree */
+.zg-tree ul { list-style: none; margin: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--code, var(--side)); overflow-x: auto; }
+.zg-tree li { display: flex; align-items: baseline; gap: 0; white-space: pre; font-size: 13.5px; line-height: 1.75; }
+.zg-tree .br { font-family: var(--chat-mono); color: var(--muted); }
+.zg-tree li.zg-top .lb { font-weight: 600; }
+.zg-tree .nt { margin-left: 10px; color: var(--muted); font-size: 12.5px; white-space: normal; }
