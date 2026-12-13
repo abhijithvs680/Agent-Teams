@@ -42,8 +42,18 @@ async def resolve_tools(config) -> list[tuple]:
     team = config["configurable"]["team"]
     on = await packs.enabled()
     entries = registry.entries_for(team["groups"], team["lead"], await mcp_client.for_workspace(team["ws"]))
-    return [(e.tool, e.as_meta()) for e in entries
-            if not e.source.startswith("pack:") or e.source.split(":", 1)[1] in on]
+    rules = await store.action_rules(team["ws"])
+    out = []
+    for e in entries:
+        if e.source.startswith("pack:") and e.source.split(":", 1)[1] not in on:
+            continue
+        meta = e.as_meta()
+        if e.group == "act":  # the workspace's rule: ask each time, run without asking, or never offered
+            meta["rule"] = store.rule_for(rules, e.tool.name)
+            if meta["rule"] == "block":
+                continue
+        out.append((e.tool, meta))
+    return out
 
 
 async def on_results(config, calls: list[dict], out: list, metas: dict) -> None:
@@ -58,7 +68,8 @@ async def on_results(config, calls: list[dict], out: list, metas: dict) -> None:
         try:
             await store.log_action(team["ws"], team["run_id"], team["member_id"], team["member"], tc["name"],
                                    meta.get("label", tc["name"]), meta.get("source", ""), tc["args"],
-                                   vault.redact(text), not text.startswith("ERROR"), "you")
+                                   vault.redact(text), not text.startswith("ERROR"),
+                                   "the workspace's rule" if meta.get("rule") == "allow" else "you")
             ws = await store.workspace(team["ws"])
             runs.publish_ws(ws, "action", tool=tc["name"])
         except Exception:

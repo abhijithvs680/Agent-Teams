@@ -88,6 +88,11 @@ class ToolsIn(BaseModel):
     server_ids: list[int] = Field(default_factory=list, max_length=50)
 
 
+class RuleIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=120)  # a tool's name, or "*" for every act tool without its own rule
+    rule: Literal["ask", "allow", "block"] | None = None  # None: the tool follows the default again
+
+
 HOOKS: dict = {}  # main.py's hooks, set by make_router; used by the shared functions below and remote.py
 
 
@@ -214,6 +219,74 @@ async def decide_card(ctx, ws: dict, a: dict, *, approve: bool | None = None, no
     return verdict
 
 
+async def new_workspace(uid: int, goal: str, mode: str = "auto", files: list[dict] | None = None, *,
+                        named: str | None = None, via: str = "") -> tuple[dict, dict]:
+    """A workspace with its Leader, briefed with the goal; its title comes a moment later (through the stream)."""
+    ws = await store.create_workspace(uid, goal, mode)
+    lead = await store.add_member(ws, "Leader", "Team leader: plans, assigns and reports", HOOKS["default_profile"],
+                                  permissions.LEAD_GROUPS, origin="workspace", is_lead=True)
+    msg = await user_message(ws, lead, goal, files or [], via=via)
+    asyncio.create_task(_name(ws, named or goal))
+    runs.publish_ws(ws, "workspace")
+    return ws, msg
+
+
+def _named_from(files: list[dict]) -> str:
+    """A goal given only as files is named from their start."""
+    text = "\n".join(f["content"][:1500] for f in files if f["kind"] == "text")
+    return text or ", ".join(f["name"] for f in files)
+
+
+async def _name(ws: dict, goal: str) -> None:
+    try:
+        title = await HOOKS["title"](goal)
+        title = re.sub(r"[\"'`*#]", "", title).strip().split("\n")[0][:60]
+        if title:
+            await store.run("UPDATE team_workspaces SET title=?, title_by='ai' WHERE id=? AND title_by='goal'",
+                            (title, ws["id"]))
+            await store.run("UPDATE threads SET title=? || ' · ' || (SELECT name FROM team_members m WHERE"
+                            " m.thread_id=threads.id) WHERE team_ws=?", (title, ws["id"]))
+            runs.publish_ws(ws, "workspace")
+    except Exception:
+        log.exception("naming workspace %s failed", ws["id"])
+
+
+async def workspace_tools(workspace_id: str) -> list:
+    """Registry entries this workspace's members can be given: built-in, tool packs that are on, connected MCP."""
+    on = await packs.enabled()
+    static = [e for e in registry.STATIC.values() if not e.source.startswith("pack:") or e.source.split(":", 1)[1] in on]
+    return [*static, *await mcp_client.for_workspace(workspace_id)]
+
+
+async def act_tools(workspace_id: str) -> list[dict]:
+    """The tools that act outside this app, each with its rule: [{name, label, risk, rule, own}]."""
+    rules = await store.action_rules(workspace_id)
+    return [{"name": e.name, "label": e.label or e.name, "risk": e.risk, "rule": store.rule_for(rules, e.name),
+             "own": e.name in rules} for e in await workspace_tools(workspace_id) if e.group == "act"]
+
+
+RULE_WORDS = {"ask": "asks you each time", "allow": "runs without asking", "block": "is never used"}
+
+
+async def set_rule(ws: dict, tool: str, rule: str | None, via: str = "") -> str:
+    """Set a workspace's rule for one act tool or the default ("*"); returns what changed, in words."""
+    tools = await act_tools(ws["id"])
+    if tool != "*":
+        found = next((t for t in tools if t["name"] == tool), None)
+        if not found:
+            raise store.Refused(f"{tool} is not a tool that acts outside this app in this workspace.")
+        label = found["label"]
+    else:
+        if rule is None:
+            raise store.Refused("The default rule cannot be removed; set ask, allow or block.")
+        label = "every other outside action"
+    await store.set_action_rule(ws["id"], tool, rule)
+    text = f"{label} {RULE_WORDS[rule]}" if rule else f"{label} follows the default rule again"
+    await store.event(ws["id"], "rules", text + (f" (via {via})" if via else ""), "you")
+    runs.publish_ws(ws, "workspace")
+    return text
+
+
 async def _apply_team(ws: dict, d: dict, add: list[dict] | None) -> str:
     plan = add if add is not None else d.get("add", [])
     added, removed = [], []
@@ -282,6 +355,8 @@ def make_router(hooks: dict) -> APIRouter:
         out = await store.workspace_view(workspace_id, ctx.uid)
         if not out:
             raise HTTPException(404, "Workspace not found")
+        out["acts"] = await act_tools(workspace_id)  # outside actions and their rules (Overview)
+        out["default_rule"] = (await store.action_rules(workspace_id)).get("*", "ask")
         live = {m["id"] for m in out["members"] if hooks["running"](m["thread_id"])}
         for m in out["members"]:
             m["live"] = m["id"] in live
@@ -345,11 +420,19 @@ def make_router(hooks: dict) -> APIRouter:
         """The tools this workspace's members can be given: built-in, tool packs that are on, and the connected
         MCP servers' tools; with the servers attached to it."""
         await mine(request, workspace_id)
-        on = await packs.enabled()
-        static = [e for e in registry.STATIC.values()
-                  if not e.source.startswith("pack:") or e.source.split(":", 1)[1] in on]
+        rules = await store.action_rules(workspace_id)
         return {"servers": await mcp_client.attached(workspace_id),
-                "tools": registry.catalog([*static, *await mcp_client.for_workspace(workspace_id)])}
+                "tools": registry.catalog(await workspace_tools(workspace_id)),
+                "acts": await act_tools(workspace_id), "default_rule": rules.get("*", "ask")}
+
+    @r.put("/workspaces/{workspace_id}/rules")
+    async def set_rule_api(workspace_id: str, body: RuleIn, request: Request):
+        """How one tool that acts outside this app is treated here: ask, allow, block (or None: the default)."""
+        _, ws = await mine(request, workspace_id)
+        try:
+            return {"ok": True, "text": await set_rule(ws, body.tool, body.rule)}
+        except store.Refused as e:
+            raise HTTPException(400, str(e))
 
     @r.put("/workspaces/{workspace_id}/tools")
     async def set_tools(workspace_id: str, body: ToolsIn, request: Request):
@@ -371,34 +454,11 @@ def make_router(hooks: dict) -> APIRouter:
         goal = body.goal.strip() or (files and FILES_ONLY)
         if not goal:
             raise HTTPException(422, "Describe the goal or attach a file.")
-        ws = await store.create_workspace(ctx.uid, goal, body.mode)
-        lead = await store.add_member(ws, "Leader", "Team leader: plans, assigns and reports", hooks["default_profile"],
-                                      permissions.LEAD_GROUPS, origin="workspace", is_lead=True)
-        msg = await user_message(ws, lead, goal, files)
-        asyncio.create_task(_name(ws, goal if body.goal.strip() else _named_from(files)))  # the Leader's title arrives a moment later, through the stream
-        runs.publish_ws(ws, "workspace")
+        ws, msg = await new_workspace(ctx.uid, goal, body.mode, files, named=goal if body.goal.strip() else _named_from(files))
         return {"id": ws["id"], "title": ws["title"], "message": msg}
 
     async def attached(uid: int, ids: list[str]) -> list[dict]:
         return await hooks["files"](uid, ids) if ids else []
-
-    def _named_from(files: list[dict]) -> str:
-        """A goal given only as files is named from their start."""
-        text = "\n".join(f["content"][:1500] for f in files if f["kind"] == "text")
-        return text or ", ".join(f["name"] for f in files)
-
-    async def _name(ws: dict, goal: str) -> None:
-        try:
-            title = await hooks["title"](goal)
-            title = re.sub(r"[\"'`*#]", "", title).strip().split("\n")[0][:60]
-            if title:
-                await store.run("UPDATE team_workspaces SET title=?, title_by='ai' WHERE id=? AND title_by='goal'",
-                                (title, ws["id"]))
-                await store.run("UPDATE threads SET title=? || ' · ' || (SELECT name FROM team_members m WHERE"
-                                " m.thread_id=threads.id) WHERE team_ws=?", (title, ws["id"]))
-                runs.publish_ws(ws, "workspace")
-        except Exception:
-            log.exception("naming workspace %s failed", ws["id"])
 
     @r.patch("/workspaces/{workspace_id}")
     async def patch(workspace_id: str, body: WorkspaceIn, request: Request):

@@ -45,12 +45,14 @@ SECRET_KEY = env("SECRET_KEY")
 
 # Models: AGENT_PROFILES maps a profile name to a model, or to {"planner": model, "builder": model} (the planner
 # answers a run's first call, the builder every later one). "openai:<model>" runs on the OpenAI-compatible
-# provider, anything else on Gemini. Example: {"default": "gemini-2.5-flash", "strong": "gemini-2.5-pro"}
+# provider, anything else on Gemini. Example: {"salient": "openai:salient-2.0", "gemini": "gemini-2.5-flash"}
 GEMINI_API_KEY = env("GEMINI_API_KEY")
 OPENAI_COMPAT_BASE_URL = env("OPENAI_COMPAT_BASE_URL")
 OPENAI_COMPAT_API_KEY = env("OPENAI_COMPAT_API_KEY")
-AGENT_PROFILES_RAW = env("AGENT_PROFILES", '{"default": "gemini-2.5-flash"}')
-DEFAULT_PROFILE_NAME = env("DEFAULT_PROFILE", "default")
+# Salient 2.0 (on the OpenAI-compatible provider) is the default for everything; Gemini is used only when the
+# OpenAI-compatible provider is not set up.
+AGENT_PROFILES_RAW = env("AGENT_PROFILES", '{"salient": "openai:salient-2.0", "gemini": "gemini-2.5-flash"}')
+DEFAULT_PROFILE_NAME = env("DEFAULT_PROFILE", "salient")
 SMALL_PROFILE_NAME = env("SMALL_PROFILE", "")  # subagents and workspace titles; empty: the default profile
 AGENT_BUDGET = json.loads(env("AGENT_BUDGET") or "null")  # {"steps": 60, "tokens": 900000} per run, or unset
 

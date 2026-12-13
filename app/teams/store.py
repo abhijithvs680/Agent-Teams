@@ -126,6 +126,11 @@ TABLES = [
         tool TEXT NOT NULL, label TEXT NOT NULL, source TEXT NOT NULL, args TEXT NOT NULL, result TEXT NOT NULL,
         ok BOOLEAN NOT NULL, approved_by TEXT, created DOUBLE PRECISION NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS team_actions_ws ON team_actions (workspace_id, id DESC)",
+    # Action rules: per workspace, how a tool that acts outside this app is treated: "ask" (a card each time, the
+    # default), "allow" (runs without asking) or "block" (members never get it). tool "*" is the default for the rest.
+    """CREATE TABLE IF NOT EXISTS team_action_rules (
+        workspace_id TEXT NOT NULL, tool TEXT NOT NULL, rule TEXT NOT NULL, updated DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (workspace_id, tool))""",
     """CREATE TABLE IF NOT EXISTS team_claims (
         object_key TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, member_id BIGINT NOT NULL, member TEXT NOT NULL,
         until DOUBLE PRECISION NOT NULL)""",
@@ -653,6 +658,31 @@ async def log_action(workspace_id: str, run_id: int | None, member_id: int | Non
                      " ok, approved_by, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *",
                      (workspace_id, run_id, member_id, member, tool, label[:200], source,
                       json.dumps(args, ensure_ascii=False, default=str)[:8000], result[:8000], ok, approved_by, now()))
+
+
+RULES = ("ask", "allow", "block")
+
+
+async def action_rules(workspace_id: str) -> dict[str, str]:
+    """{tool name or "*": rule}; a tool without its own rule follows "*", and without that, "ask"."""
+    return {r["tool"]: r["rule"] for r in await rows("SELECT tool, rule FROM team_action_rules WHERE workspace_id=?",
+                                                     (workspace_id,))}
+
+
+async def set_action_rule(workspace_id: str, tool: str, rule: str | None) -> None:
+    """rule None removes the tool's own rule (it follows the default again)."""
+    if rule is None:
+        await run("DELETE FROM team_action_rules WHERE workspace_id=? AND tool=?", (workspace_id, tool))
+        return
+    if rule not in RULES:
+        raise Refused(f"A rule is one of {', '.join(RULES)}.")
+    await run("INSERT INTO team_action_rules (workspace_id, tool, rule, updated) VALUES (?,?,?,?) ON CONFLICT"
+              " (workspace_id, tool) DO UPDATE SET rule=EXCLUDED.rule, updated=EXCLUDED.updated",
+              (workspace_id, tool, rule, now()))
+
+
+def rule_for(rules: dict[str, str], tool: str) -> str:
+    return rules.get(tool) or rules.get("*") or "ask"
 
 
 async def actions(workspace_id: str, member_id: int | None = None, before: int | None = None, limit: int = 100) -> list[dict]:

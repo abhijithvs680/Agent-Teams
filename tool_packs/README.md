@@ -10,9 +10,9 @@ A pack defines `TOOLS`, a list of LangChain tools. Each tool's `metadata` sets i
 | `read`     | reads data; runs freely                                                        |
 | `research` | reads outside content (web); runs freely, results labelled untrusted           |
 | `report`   | saves results inside this app; runs freely ("manual" workspaces ask first)     |
-| `act`      | changes something outside this app; every call waits for the user's approval   |
+| `act`      | changes something outside this app; follows the workspace's rule (ask by default) |
 
-Add `"risk": "high"` to an `act` tool to make the user confirm too (and keep it off WhatsApp approvals).
+Add `"risk": "high"` to an `act` tool to flag it: its cards warn that it may not be reversible.
 Set `"untrusted": False` only for tools whose results never contain outside text.
 
 Packs are code that runs inside the app with its permissions: only the deployment's administrator puts files

@@ -114,7 +114,7 @@ GET ${esc(location.origin)}/api/workspaces/{id}/records
 GET ${esc(location.origin)}/api/workspaces/{id}/records/{set}/rows?search=&amp;limit=50
 GET ${esc(location.origin)}/api/workspaces/{id}/records/{set}/export.csv
 Authorization: Bearer &lt;your API key&gt;</pre></div>`,
-        servers: () => `<h3>Connected tools (MCP servers)</h3><p class="muted">Tools from other systems. Turn them on per workspace (Overview → Connected tools). Read-only tools run freely for members with Read; every other tool waits for your approval on each call.${d.secrets_sealed ? '' : ' <b>SECRET_KEY is not set: headers cannot be stored.</b>'}</p>
+        servers: () => `<h3>Connected tools (MCP servers)</h3><p class="muted">Tools from other systems. Turn them on per workspace (Overview → Connected tools). Read-only tools run freely for members with Read; the others follow each workspace's Outside actions rules (ask, allow or block).${d.secrets_sealed ? '' : ' <b>SECRET_KEY is not set: headers cannot be stored.</b>'}</p>
           ${d.servers.map(sv => serverHtml(sv)).join('') || '<div class="muted">None yet.</div>'}
           ${S.me.is_owner ? serverForm() : '<div class="muted">The owner adds servers.</div>'}`,
         packs: () => `<h3>Tool packs</h3><p class="muted">Python tools the administrator put in the tool_packs folder. Each stays off until you turn it on.</p>
@@ -141,7 +141,7 @@ Authorization: Bearer &lt;your API key&gt;</pre></div>`,
       ${S.me.is_owner ? `<button class="sm" type="button" data-refresh="${sv.id}">Refresh</button><button class="sm" type="button" data-delserver="${sv.id}">Remove</button>` : ''}</div>
       ${(sv.tools || []).length && S.me.is_owner ? `<details><summary class="muted">Tools and how each is treated</summary>${sv.tools.map(t => {
         const mode = (sv.disabled_tools || []).includes(t.name) ? 'off' : (sv.read_tools || []).includes(t.name) || t.read_only ? 'read' : (sv.high_tools || []).includes(t.name) || t.destructive ? 'high' : 'act';
-        return `<div class="line"><span class="k"><code>${esc(t.name)}</code><br><small class="muted">${esc((t.description || '').slice(0, 160))}</small></span><select class="t-in" style="width:auto" data-toolmode="${esc(t.name)}">${[['read', 'Read: runs freely'], ['act', 'Act: asks you'], ['high', 'Act, high risk'], ['off', 'Off']].map(([v, l]) => `<option value="${v}"${v === mode ? ' selected' : ''}>${l}</option>`).join('')}</select></div>`;
+        return `<div class="line"><span class="k"><code>${esc(t.name)}</code><br><small class="muted">${esc((t.description || '').slice(0, 160))}</small></span><select class="t-in" style="width:auto" data-toolmode="${esc(t.name)}">${[['read', 'Read: runs freely'], ['act', 'Act: follows the rules'], ['high', 'Act, high risk'], ['off', 'Off']].map(([v, l]) => `<option value="${v}"${v === mode ? ' selected' : ''}>${l}</option>`).join('')}</select></div>`;
       }).join('')}<div class="acts"><button class="btn primary sm" type="button" data-savemodes="${sv.id}">Save</button></div></details>` : ''}</div>`;
   }
   function serverForm() {

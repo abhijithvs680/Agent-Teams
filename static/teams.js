@@ -241,7 +241,7 @@
         <div class="fld"><span>Workspaces that use WhatsApp</span><div class="t-rlist">${wsRows}</div></div>
         <label class="fld"><span>Messages without a workspace go to</span><select class="t-in" name="default_ws">${T.list.filter(w => w.remote).map(w => `<option value="${w.id}"${w.id === L.default_ws ? ' selected' : ''}>${esc(w.title)}</option>`).join('') || '<option value="">Turn on a workspace first</option>'}</select></label>
         <div class="fld"><span>Send me</span><div class="t-chks">${chk('n_cards', N.cards, 'Cards that need me')}${chk('n_replies', N.replies, "The Leader's replies")}${chk('n_blocked', N.blocked, 'Blocked tasks')}${chk('n_done', N.done, 'Finished work')}${chk('n_failed', N.failed, 'Problems')}</div></div>
-        <div class="fld"><span>Approvals</span>${chk('approvals', S.approvals, 'Answer cards from WhatsApp')}<small class="muted">Every card can be answered from WhatsApp. Actions in connected tools ask for a second "confirm" after the card says what they will do; high-risk ones are answered on the page only.</small></div>
+        <div class="fld"><span>Approvals</span>${chk('approvals', S.approvals, 'Answer cards from WhatsApp')}<small class="muted">Every card can be answered from WhatsApp. Actions in connected tools ask for a second "confirm" after the card says what they will do. Everything else (rules, mode, pause, new workspaces) can be run from WhatsApp too: send help.</small></div>
         <div class="fld"><span>Quiet hours</span><div class="t-chks">${chk('q_on', Q.on, 'Hold messages from')}<input class="t-in t-time" type="time" name="q_start" value="${esc(Q.start)}"> to <input class="t-in t-time" type="time" name="q_end" value="${esc(Q.end)}"></div>${chk('q_cards', Q.cards, 'Cards still come during quiet hours')}</div>
         <div class="fld"><span>Recent messages · ${L.sent_30d} in 30 days</span><div class="t-rlist">${recent}</div></div>
         <small class="muted">On WhatsApp, send <b>help</b> for the commands: status, waiting, workspaces, use, pause, resume, stop, start, unlink.</small>
@@ -1137,8 +1137,14 @@
       const open = T.ws.approvals.filter(a => a.status === 'open');
       if (open.length) parts.push(box(`Waiting for you · ${open.length}`, open.map(a => `<div class="chg"><span class="tx"><b>${esc(a.requested_by)}</b><span class="clamp3" title="${esc(a.summary)}">${esc(a.summary)}</span></span><button type="button" class="sm" data-card="${a.id}">Open</button></div>`).join('')));
       const servers = T.meta.servers || [];
-      parts.push(box('Connected tools', servers.length ? servers.map(sv => `<label class="line" style="cursor:pointer"><span class="k">${esc(sv.name)} <span class="muted">· ${sv.tools} tools${sv.enabled ? '' : ' · off'}</span></span><input type="checkbox" data-server="${sv.id}"${(T.ws.mcp || []).includes(sv.id) ? ' checked' : ''} style="margin-left:auto"></label>`).join('') + '<div class="muted" style="font-size:12px;margin-top:4px">Members with Read use read-only tools; Act tools ask you before every call.</div>'
+      parts.push(box('Connected tools', servers.length ? servers.map(sv => `<label class="line" style="cursor:pointer"><span class="k">${esc(sv.name)} <span class="muted">· ${sv.tools} tools${sv.enabled ? '' : ' · off'}</span></span><input type="checkbox" data-server="${sv.id}"${(T.ws.mcp || []).includes(sv.id) ? ' checked' : ''} style="margin-left:auto"></label>`).join('') + '<div class="muted" style="font-size:12px;margin-top:4px">Members with Read use read-only tools; the rest follow Outside actions below.</div>'
         : '<div class="muted">No MCP servers yet. The owner adds them in Settings.</div>'));
+      const RULES = [['ask', 'Ask me'], ['allow', 'Allow'], ['block', 'Block']];
+      const ruleSel = (tool, value, withDefault) => `<select class="t-in" style="width:auto;margin-left:auto" data-rule="${esc(tool)}" aria-label="Rule">${withDefault ? `<option value=""${value === '' ? ' selected' : ''}>Default</option>` : ''}${RULES.map(([v, l]) => `<option value="${v}"${v === value ? ' selected' : ''}>${l}</option>`).join('')}</select>`;
+      const acts = T.ws.acts || [];
+      parts.push(box('Outside actions', `<div class="line"><span class="k">Default</span>${ruleSel('*', T.ws.default_rule || 'ask', false)}</div>`
+        + acts.map(t => `<div class="line"><span class="k" title="${esc(t.name)}">${esc(t.label)}${t.risk === 'high' ? ' <span class="chip">high risk</span>' : ''}</span>${ruleSel(t.name, t.own ? t.rule : '', true)}</div>`).join('')
+        + `<div class="muted" style="font-size:12px;margin-top:4px">${acts.length ? 'Ask me: a card before each call. Allow: runs without asking, still logged under Actions. Block: members never get it.' : 'No tool here acts outside this app yet: connect one above, or turn on a tool pack in Settings.'}</div>`));
     }
     if (tab !== 'actions' && tab !== 'activity' && tab !== 'records' && !(tab === 'artifacts' && T.sel.artifact)) parts.push(recentChanges());
     insp.innerHTML = parts.join('');
@@ -1247,6 +1253,11 @@
       const ids = [...insp.querySelectorAll('[data-server]')].filter(x => x.checked).map(x => Number(x.dataset.server));
       try { await tapi(`/workspaces/${T.id}/tools`, { method: 'PUT', body: JSON.stringify({ server_ids: ids }) }); await loadView(); } catch (err) { alert(err.message); }
       return;
+    }
+    const rl = e.target.closest('[data-rule]');
+    if (rl) {
+      try { await tapi(`/workspaces/${T.id}/rules`, { method: 'PUT', body: JSON.stringify({ tool: rl.dataset.rule, rule: rl.value || null }) }); } catch (err) { alert(err.message); }
+      await loadView(); return;
     }
     const s = e.target.closest('[data-ws]');
     if (s) { await patch('/workspaces/' + T.id, { [s.dataset.ws]: s.dataset.ws === 'max_runs' ? Number(s.value) : s.value }); await loadView(); return; }

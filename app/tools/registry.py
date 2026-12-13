@@ -26,7 +26,7 @@ GROUP_HINT = {
     "read": "Read the board, artifacts, records and read-only connected tools",
     "research": "Search the web and read public pages",
     "report": "Save artifacts and add or update records",
-    "act": "Use connected tools that change things outside this app; every call waits for your approval",
+    "act": "Use connected tools that change things outside this app; each follows the workspace's rule: ask you, run, or never",
     "subagents": "Split a task among temporary helpers",
 }
 LEAD_GROUPS = ["read", "research", "report"]
@@ -84,8 +84,8 @@ def entries_for(groups: list[str], lead: bool, extra: list[Entry] = ()) -> list[
     return list(out.values())
 
 
-def catalog(extra: list[Entry] = ()) -> list[dict]:
-    """What the settings screen lists."""
+def catalog(entries: list[Entry] | None = None) -> list[dict]:
+    """What the settings screen lists: the given entries, or every built-in one."""
     return [{"name": e.name, "group": e.group, "risk": e.risk, "source": e.source, "label": e.label or e.name,
              "description": (e.tool.description or "").split("\n")[0][:300]}
-            for e in [*STATIC.values(), *extra]]
+            for e in (STATIC.values() if entries is None else entries)]

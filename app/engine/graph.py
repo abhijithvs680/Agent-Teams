@@ -8,7 +8,8 @@ configurable["team"] entry, set by the run queue (app/teams/runs.py):
 - a step cap per run.
 
 Approvals: a call to an "act" tool (one with effects outside this app: an MCP server's write, a tool pack's
-action) always pauses the turn with interrupt() for the user's decision; in a workspace set to "manual", the
+action) pauses the turn with interrupt() for the user's decision, unless the workspace's rule allows that tool
+(meta "rule"; a blocked tool is never offered); in a workspace set to "manual", the
 "report" tools (writes inside this app: artifacts, records) do too. request_decision always pauses; ask_user
 pauses inside the tool for the user's answers. A rejection goes back to the model with the user's feedback.
 """
@@ -221,7 +222,8 @@ def build_graph(checkpointer, *, resolve_tools, team_prompt, team_guard=None, on
             if tc["name"] not in known:
                 continue  # refused in tools, not asked about
             meta = known[tc["name"]][1]
-            if tc["name"] == "request_decision" or meta["group"] == "act" or (manual and meta["group"] == "report"):
+            acts = meta["group"] == "act" and meta.get("rule", "ask") != "allow"  # the workspace may allow it
+            if tc["name"] == "request_decision" or acts or (manual and meta["group"] == "report"):
                 ask.append({"id": tc["id"], "tool": tc["name"], "args": tc["args"], "group": meta["group"],
                             "risk": meta.get("risk", "normal"), "label": meta.get("label", tc["name"])})
         if not ask:

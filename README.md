@@ -22,9 +22,12 @@ mapper, a consent auditor), keeps a `findings` record set up to date, and a dash
   | read         | the board, records, artifacts; read-only MCP | no                                        |
   | research     | web search, page reading (untrusted text)    | no                                        |
   | report       | save records and artifacts                   | only in "manual" workspaces               |
-  | act          | anything outside this app (MCP tools, packs) | always; high-risk tools also need confirm |
+  | act          | anything outside this app (MCP tools, packs) | your rule per workspace: ask, allow, block |
   | coordinate   | the Leader's planning tools                  | its proposals become cards                |
 
+- **Outside actions**: each workspace has rules for the tools that act outside the app: *ask* (a card before
+  each call, the default), *allow* (runs without asking) or *block* (members never get it), with a default for
+  the rest. Set them on the workspace's Overview or from WhatsApp.
 - **Actions**: every call of an `act` tool is logged on the workspace's Actions tab with its input, result and
   who approved it.
 - **Stop**: a workspace can be paused, which stops every run at once until you start it again.
@@ -32,7 +35,7 @@ mapper, a consent auditor), keeps a `findings` record set up to date, and a dash
 ## Run it
 
 ```powershell
-copy .env.example .env   # then set GEMINI_API_KEY and SECRET_KEY
+copy .env.example .env   # then set OPENAI_COMPAT_BASE_URL/_API_KEY (Salient 2.0) and SECRET_KEY
 docker compose up -d --build
 ```
 
@@ -75,8 +78,10 @@ GET  /api/workspaces/{id}/records/{set}/export.csv
 ## WhatsApp
 
 Set the `TWILIO_*` values and `PUBLIC_URL`, point the Twilio WhatsApp webhook at `PUBLIC_URL/api/remote/whatsapp`,
-and link your number from a workspace's remote control. You can message the Leader, get its replies and cards,
-and approve medium-risk steps with a confirm; high-risk steps can be answered only on the page.
+and link your number from the page (Remote control). After that everything can be run from WhatsApp: message the
+Leader, answer cards (outside actions need a second *confirm*), start a workspace (`new: goal`), switch
+(`workspaces`, `use 2`), pause and resume, `mode auto|manual`, the action rules (`rules`, `allow 2`, `ask 2`,
+`block 2`, `allow all`), `remote on|off` and `approvals on|off`. Send `help` for the list.
 
 ## Tests
 

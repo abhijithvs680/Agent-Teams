@@ -21,7 +21,7 @@ from langchain_core.tools import tool  # noqa: E402
 
 from app import main  # noqa: E402
 from app.engine import graph as engine, models  # noqa: E402
-from app.teams import store  # noqa: E402
+from app.teams import remote, store  # noqa: E402
 from app.tools import registry  # noqa: E402
 
 PINGS: list[str] = []
@@ -66,6 +66,10 @@ class Scripted:
             return AIMessage("Done.")
         if "team_reply" in done:
             return AIMessage("")
+        if "ping again" in last_human:
+            if "ping_outside" not in done:
+                return call("ping_outside", {"note": "again"})
+            return call("team_reply", {"text": "Pinged again."})
         if "approved the record set" in last_human:
             if "records_add" not in done:
                 return call("records_add", {"record_set": "findings", "rows": [
@@ -158,6 +162,58 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(out["result"]["structuredContent"]["total"], 1)
             self.assertEqual(other.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code, 401)
             self.assertEqual(other.post("/api/keys", headers=auth, json={"label": "more"}).status_code, 403)
+
+            # the workspace's rules: allowed, the outside action runs without a card; blocked, it is not offered
+            r = c.put(f"/api/teams/workspaces/{ws_id}/rules", json={"tool": "ping_outside", "rule": "allow"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(c.put(f"/api/teams/workspaces/{ws_id}/rules", json={"tool": "nope", "rule": "allow"}).status_code, 400)
+            acts = {t["name"]: t for t in view()["acts"]}
+            self.assertEqual((acts["ping_outside"]["rule"], acts["ping_outside"]["own"]), ("allow", True))
+            cards_before = len(view()["approvals"])
+            self.assertEqual(c.post(f"/api/teams/workspaces/{ws_id}/messages", json={"text": "ping again"}).status_code, 200)
+            wait_for(lambda: any(m["kind"] == "leader" and "Pinged again" in m["body"] for m in view()["messages"]), what="the second reply")
+            self.assertEqual(PINGS, ["two findings saved", "again"])
+            self.assertEqual(len(view()["approvals"]), cards_before)
+            self.assertEqual(c.get(f"/api/teams/workspaces/{ws_id}/actions").json()[0]["approved_by"], "the workspace's rule")
+            team = {"groups": ["read", "report", "act"], "lead": True, "ws": ws_id}
+            names = lambda: {t.name for t, _ in c.portal.call(main.resolve_tools, {"configurable": {"team": team}})}  # noqa: E731
+            self.assertIn("ping_outside", names())
+            c.put(f"/api/teams/workspaces/{ws_id}/rules", json={"tool": "*", "rule": "block"})
+            c.put(f"/api/teams/workspaces/{ws_id}/rules", json={"tool": "ping_outside", "rule": None})
+            self.assertNotIn("ping_outside", names())
+            c.put(f"/api/teams/workspaces/{ws_id}/rules", json={"tool": "*", "rule": "ask"})
+
+            # WhatsApp runs the same controls
+            sent = []
+
+            async def fake_reply(r, body, w=None):
+                sent.append(body)
+            remote.reply = fake_reply
+            uid = me["uid"]
+            c.portal.call(store.run, "INSERT INTO team_remote (uid, phone, linked, default_ws) VALUES (?,?,?,?)",
+                          (uid, "+15550001", time.time(), ws_id))
+            c.portal.call(store.run, "UPDATE team_workspaces SET remote=TRUE WHERE id=?", (ws_id,))
+
+            def wa(text):
+                r = c.portal.call(remote.remote_of, uid)
+                c.portal.call(remote._command, r, {}, {"Body": text}, text, None)
+                return sent[-1]
+            self.assertIn("Ping outside", wa("rules"))
+            self.assertIn("never used", wa("block 1"))
+            self.assertEqual(c.portal.call(store.action_rules, ws_id).get("ping_outside"), "block")
+            self.assertIn("runs without asking", wa("allow all"))
+            self.assertIn("manual mode", wa("mode manual"))
+            self.assertEqual(view()["ws"]["mode"], "manual")
+            self.assertIn("off", wa("approvals off"))
+            self.assertFalse(c.portal.call(remote.remote_of, uid)["settings"]["approvals"])
+            wa("approvals on")
+            before = len(c.get("/api/teams/workspaces").json())
+            self.assertIn("Started a workspace", wa("new: Track our vendor contracts"))
+            self.assertEqual(len(c.get("/api/teams/workspaces").json()), before + 1)
+            self.assertNotEqual(c.portal.call(remote.remote_of, uid)["default_ws"], ws_id)
+            c.portal.call(remote._command, c.portal.call(remote.remote_of, uid), {}, {"Body": "new vendors came in"},
+                          "new vendors came in", None)  # a plain message, not a command
+            self.assertEqual(len(c.get("/api/teams/workspaces").json()), before + 1)
 
             # a second person sees none of it
             self.assertEqual(c.post("/api/users", json={"email": "member@example.test", "password": "member password 1"}).status_code, 201)

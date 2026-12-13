@@ -14,8 +14,8 @@ do the tasks. One request runs on its own from start to finish; the user never h
    member has a different title. For a vendor review that could be "Market Researcher", "Vendor Risk Analyst",
    "Contract Reviewer" and "Report Writer". Give each a role in plain words, instructions, a model and tool
    groups: read (board, artifacts, records, read-only connected tools), research (the web), report (save
-   artifacts and records), act (connected tools that change things outside this app; every call waits for the
-   user's approval), subagents. Give act only to members whose task needs it. The user approves or edits the
+   artifacts and records), act (connected tools that change things outside this app; the user's rules decide
+   whether each asks first, runs, or is blocked), subagents. Give act only to members whose task needs it. The user approves or edits the
    team on a card, and you are told the result.
 3. When the team's results are structured (findings, vendors, risks, contacts, controls), propose a record set
    with records_propose_set before the work starts, so members save rows there instead of prose. Records are

@@ -15,7 +15,10 @@ status, pause and resume.
   only one per workspace until the owner writes back; what was held then goes out as one digest.
 - Approvals by risk: questions and team, context, record set, artifact, decision and change cards are answered
   with yes/no; a step of a tool that acts outside this app needs a second "confirm", sent after the card has
-  spelled out what exactly it will do; a high-risk step can only be answered on the page.
+  spelled out what exactly it will do (a high-risk one says it may not be reversible).
+- Control: everything the page does for a workspace can be done here too: start a workspace (new), switch,
+  Remote control on/off, pause/resume, auto/manual mode, the action rules (rules, allow/ask/block), and
+  WhatsApp approvals on/off. Only linking the phone starts on the page (a code proves it is the owner).
 - Text: cards say who asks for what in plain words; views (OpenUI) are drawn as text (waview), with a link
   when part of one (a diagram) can only be seen on the page.
 - Runs act for the workspace owner with no page open (runs.py), so WhatsApp alone keeps a team going.
@@ -59,7 +62,6 @@ HOURLY = 60  # update notices per workspace an hour (cards and answers to the ow
 RETRIES = (60, 180, 360)  # seconds before each new attempt to send
 IN_PER_MINUTE = 30  # messages a phone may send a minute
 CATCH_UP = 900  # on start, messages Twilio could not deliver this many seconds back are fetched and handled
-CARD_DAYS = 7  # cards older than this are answered on the page only
 STALE_LINK = 90 * 86400  # a phone that has not written for this long must link again (numbers are recycled)
 MAX_BODY = 1500  # characters in one WhatsApp message (Twilio's limit is 1600)
 HOOKS: dict = {}  # set by main.py: save_file(uid, name, data, mime) -> attachment
@@ -71,10 +73,13 @@ DEFAULTS = {"notify": {"cards": True, "replies": True, "blocked": True, "done": 
 HELP = ("*Agent Teams*\n"
         "• Any text: a message to the Leader\n"
         "• Reply *yes* or *no* to a card (a note may follow), or *approve 12* / *reject 12 reason*\n"
-        "• *status*: where the work is\n"
-        "• *waiting*: what needs you\n"
-        "• *workspaces*, *use 2*: list or switch workspaces\n"
+        "• *status*: where the work is · *waiting*: what needs you\n"
+        "• *new:* goal: start a workspace with that goal\n"
+        "• *workspaces*, *use 2*: list or switch workspaces · *remote off*: stop this one messaging you\n"
         "• *pause*: stop all work in the workspace now; *resume*: start it again\n"
+        "• *mode auto* / *mode manual*: manual also asks before saving records and documents\n"
+        "• *rules*: what outside actions may do; *allow 2*, *ask 2*, *block 2* (or *all*) to change\n"
+        "• *approvals on* / *off*: answering cards from WhatsApp\n"
         "• *stop*, *start*: WhatsApp messages from Agent Teams\n"
         "• *unlink*: disconnect this phone")
 
@@ -343,7 +348,7 @@ async def _target(ws: dict, kind: str, force: bool = False) -> tuple[dict, dict]
 
 def risk_of(a: dict) -> str:
     """'question', 'low', 'medium' or 'high': what answering this card over WhatsApp may do. A step of a tool that
-    acts outside this app is medium (asks for "confirm"), high risk ones are answered on the page only."""
+    acts outside this app is medium, a high-risk one high: both need a second "confirm"."""
     if a["kind"] == "clarification":
         return "question"
     if a["kind"] != "approval":
@@ -437,9 +442,9 @@ def card_text(w: dict, a: dict, who: str, allowed: bool = True) -> str:
     else:
         body = f"*{who}*: {_short(summary, 500)}"
     if not allowed:
-        return f"{head}\n{body}\n\nApprovals from WhatsApp are off in your settings. Answer it on the page: {link or 'open Agent Teams'}"
+        return f"{head}\n{body}\n\nApprovals from WhatsApp are off: send *approvals on*, or answer it on the page: {link or 'open Agent Teams'}"
     if risk == "high":
-        how = "This one can only be answered on the page."
+        how = "Reply *yes* to allow it (you will be asked to confirm; it may not be reversible) or *no* to stop it."
     elif risk == "medium":
         how = "Reply *yes* to allow it (you will be asked to confirm) or *no* to stop it. A note may follow."
     elif kind == "approval":
@@ -595,7 +600,7 @@ async def deliver(row: dict) -> None:
     elif row["kind"] == "card" and not template:
         a = await store.one("SELECT * FROM team_approvals WHERE id=?", (row["approval_id"],))
         tpl = settings_of()["templates"]["card"]
-        if tpl and a and risk_of({**a, "detail": json.loads(a["detail"] or "{}")}) in ("low", "medium") \
+        if tpl and a and risk_of({**a, "detail": json.loads(a["detail"] or "{}")}) != "question" \
                 and r["settings"]["approvals"]:
             template, variables = tpl, {"1": _var(body, 1000)}
     try:
@@ -639,7 +644,8 @@ async def _template_for(row: dict, w: dict | None) -> tuple[str, dict | None]:
 # ------------------------------------------------------------------------------------------- what comes in
 
 COMMANDS = {"help", "menu", "?", "status", "waiting", "workspaces", "use", "pause", "resume", "stop", "start", "unlink",
-            "approve", "reject", "yes", "no", "ok", "confirm", "answer"}
+            "approve", "reject", "yes", "no", "ok", "confirm", "answer", "new", "remote", "mode", "rules", "allow",
+            "ask", "block", "approvals"}
 YES = {"yes", "approve", "ok", "y", "👍", "approved"}
 NO = {"no", "reject", "n", "👎", "rejected"}
 
@@ -779,12 +785,42 @@ async def _command(r: dict, row: dict, data: dict, text: str, replied: dict | No
     if word == "waiting" and not rest:
         await _waiting(r)
         return
+    newm = re.match(r"(?is)^new(?:\s+workspace)?\s*:\s*(\S.*)", text)  # "new: goal" (a bare "new ..." is a message)
+    if newm and not payload:
+        await _new(r, newm.group(1).strip(), data, media)
+        return
+    if word == "approvals" and rest.strip().lower() in ("on", "off"):
+        on = rest.strip().lower() == "on"
+        await _save_settings(r, {"approvals": on})
+        await reply(r, "Approvals from WhatsApp are on: answer cards here." if on else
+                    "Approvals from WhatsApp are off: cards still come here, answer them on the page.")
+        return
     w = await _workspace_for(r, replied)
     if not w:
-        await reply(r, "No workspace has Remote control on. Turn it on on the page, on the workspace's card.")
+        await reply(r, "No workspace sends to WhatsApp yet. Send *workspaces* and *use 1*, or *new:* and a goal.")
+        return
+    if word == "remote" and rest.strip().lower() in ("on", "off"):
+        on = rest.strip().lower() == "on"
+        await switch(w, on)
+        await reply(r, f"Remote control is {'on' if on else 'off'} for *{w['title']}*."
+                       + ("" if on else " Send *use* and its number to turn it on again."), w if on else None)
         return
     if not w["remote"]:
-        await reply(r, f"Remote control is off for *{w['title']}*. Turn it on on the page, or send *workspaces*.", w)
+        await reply(r, f"Remote control is off for *{w['title']}*. Send *remote on* to turn it on, or *workspaces*.")
+        return
+    if word == "mode" and rest.strip().lower() in ("auto", "manual"):
+        mode = rest.strip().lower()
+        await store.update_workspace(w["id"], mode=mode)
+        await store.run("UPDATE threads SET mode=? WHERE team_ws=?", (mode, w["id"]))
+        await store.event(w["id"], "mode", f"mode {mode} (via WhatsApp)", "you")
+        runs.publish_ws(w, "workspace")
+        await reply(r, f"*{w['title']}* is in {mode} mode: " + ("outside actions follow the rules; saving records"
+                    " and documents runs freely." if mode == "auto" else "saving records and documents asks you too."), w)
+        return
+    if word == "rules" and not rest:
+        await reply(r, await rules_text(w), w)
+        return
+    if word in ("allow", "ask", "block") and rest and await _rule(r, w, word, rest.strip()):
         return
     if word == "status" and not rest:
         await reply(r, await status_text(w), w)
@@ -810,6 +846,57 @@ async def _command(r: dict, row: dict, data: dict, text: str, replied: dict | No
     await _to_leader(r, w, text, data, media)
 
 
+async def _save_settings(r: dict, change: dict) -> None:
+    merged = _settings({**r["settings"], **change})
+    await store.run("UPDATE team_remote SET settings=? WHERE uid=?", (json.dumps(merged), r["uid"]))
+    r["settings"] = merged
+
+
+async def _new(r: dict, goal: str, data: dict, media: int) -> None:
+    """'new <goal>': a workspace with that goal, on Remote control and the default; files sent with it go along."""
+    ws, _ = await teams_api.new_workspace(r["uid"], goal, "auto", via="WhatsApp")
+    files = await _media(r, ws, data, media) if media else []
+    if files:
+        await teams_api.user_message(ws, await store.lead_ref(ws["id"]), "Read the attached files.", files, via="WhatsApp")
+    await store.run("UPDATE team_workspaces SET remote=TRUE WHERE id=?", (ws["id"],))
+    await store.run("UPDATE team_remote SET default_ws=? WHERE uid=?", (ws["id"], r["uid"]))
+    await store.event(ws["id"], "remote", "started from WhatsApp, Remote control on", "you")
+    ws = await store.workspace(ws["id"])
+    await reply(r, f"Started a workspace: _{_var(goal, 200)}_\nIts Leader will write to you here. Messages now go to it.", ws)
+
+
+async def rules_text(w: dict) -> str:
+    tools = await teams_api.act_tools(w["id"])
+    rules = await store.action_rules(w["id"])
+    head = f"*{w['title']}* · outside actions\nDefault: {teams_api.RULE_WORDS[rules.get('*', 'ask')]}"
+    if not tools:
+        return head + "\nNo tool here acts outside the app yet (connect one on the page → Settings → Connected tools)."
+    lines = [f"{i}. {t['label']}{' (high risk)' if t['risk'] == 'high' else ''}: {teams_api.RULE_WORDS[t['rule']]}"
+             + ("" if t["own"] else " (default)") for i, t in enumerate(tools, 1)]
+    return head + "\n" + "\n".join(lines) + "\n\nSend *allow 2*, *ask 2* or *block 2*; *allow all* sets the default."
+
+
+async def _rule(r: dict, w: dict, word: str, rest: str) -> bool:
+    """'allow 2', 'block shop: create_refund', 'ask all'. False when the text names no tool (a message instead)."""
+    tools = await teams_api.act_tools(w["id"])
+    q = rest.lower()
+    if q in ("all", "everything", "default"):
+        tool = "*"
+    elif q.isdigit():
+        if not 1 <= int(q) <= len(tools):
+            await reply(r, "No such tool. Send *rules* for the list.", w)
+            return True
+        tool = tools[int(q) - 1]["name"]
+    else:
+        found = next((t for t in tools if q in (t["name"].lower(), t["label"].lower())), None)
+        if not found:
+            return False
+        tool = found["name"]
+    text = await teams_api.set_rule(w, tool, word, via="WhatsApp")
+    await reply(r, f"*{w['title']}*: {text}." + (" Tools with their own rule keep it." if tool == "*" else ""), w)
+    return True
+
+
 async def _use(r: dict, rest: str) -> bool:
     """'use 2' or 'use purchases': switch the default workspace. False when the text names no workspace and
     is not a number ("use the vendor sheet ..." is a message for the Leader)."""
@@ -826,8 +913,8 @@ async def _use(r: dict, rest: str) -> bool:
         if not pick:
             return False
     if not pick["remote"]:
-        await reply(r, f"Remote control is off for *{pick['title']}*. Turn it on on the page first.")
-        return True
+        await switch(pick, True)
+        pick = await store.workspace(pick["id"])
     await store.run("UPDATE team_remote SET default_ws=? WHERE uid=?", (pick["id"], r["uid"]))
     await reply(r, f"Now on *{pick['title']}*. Messages go to its Leader.", pick)
     return True
@@ -844,7 +931,7 @@ async def _waiting(r: dict) -> None:
     for a in cards:
         a["detail"] = json.loads(a["detail"] or "{}")
         risk = risk_of(a)
-        how = {"question": "reply *answer {id} …*", "high": "answer on the page", "medium": "*approve {id}* then *confirm*",
+        how = {"question": "reply *answer {id} …*", "high": "*approve {id}* then *confirm*", "medium": "*approve {id}* then *confirm*",
                "low": "*approve {id}* / *reject {id}*"}[risk].format(id=a["id"])
         lines.append(f"• {a['id']} · {a['ws_title']} · {a['requested_by']}: {_var(a['summary'], 160)} ({how})")
     await reply(r, "*Waiting for you*\n" + "\n".join(lines))
@@ -903,14 +990,10 @@ async def _open_card(r: dict, approval_id: int) -> dict:
                         " w.id=a.workspace_id WHERE a.id=? AND w.deleted_at IS NULL", (approval_id,))
     if not a or a["owner"] != r["uid"]:
         raise store.Refused(f"There is no card {approval_id}. Send *waiting* for the list.")
-    if not a["remote"]:
-        raise store.Refused("Remote control is off for that card's workspace.")
     a["detail"] = json.loads(a["detail"] or "{}")
     if a["status"] != "open":
         when = datetime.fromtimestamp(a["decided"] or time.time(), timezone.utc).strftime("%d %b %H:%M UTC")
         raise store.Refused(f"Card {a['id']} was already answered ({a['decided_by'] or 'you'}, {when}).")
-    if time.time() - a["created"] > CARD_DAYS * 86400:
-        raise store.Refused(f"Card {a['id']} is older than {CARD_DAYS} days: answer it on the page. {open_link(a['workspace_id'], a['owner'])}")
     return a
 
 
@@ -930,9 +1013,8 @@ async def answer_card(r: dict, a: dict, verdict, note: str, text: str, confirmed
     if verdict == "answer":
         raise store.Refused(f"Card {a['id']} needs *approve {a['id']}* or *reject {a['id']}*.")
     if not r["settings"]["approvals"]:
-        raise store.Refused(f"Approvals from WhatsApp are off. Answer card {a['id']} on the page: {link or 'open Agent Teams'}")
-    if verdict and risk == "high":
-        raise store.Refused(f"Card {a['id']} is high risk: answer it on the page. {link}".strip())
+        raise store.Refused(f"Approvals from WhatsApp are off. Send *approvals on*, or answer card {a['id']} on the page:"
+                            f" {link or 'open Agent Teams'}")
     if verdict and risk in ("medium", "high") and not confirmed:
         pending = {"approval": a["id"], "note": note, "until": time.time() + 600}
         await store.run("UPDATE team_remote SET pending=? WHERE uid=?", (json.dumps(pending), r["uid"]))
