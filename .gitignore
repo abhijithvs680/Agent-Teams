@@ -6,3 +6,6 @@ data/
 node_modules/
 static/genui/
 private/
+genui/dist/
+genui/dist-prompt/
+genui/src/zc.generated.css

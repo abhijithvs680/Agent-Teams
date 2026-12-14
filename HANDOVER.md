@@ -36,7 +36,7 @@ Other apps read them through this app's REST API or its own MCP server.
 | `app/teams/` | workspaces and store, the run queue (`runs.py`, leases with SKIP LOCKED), the API (`api.py`, including `decide_card`, `new_workspace`, `set_rule`, `act_tools`), Leader guidance (`context.py`), team tools, claims, WhatsApp (`remote.py`, `waview.py`) |
 | `app/records.py` | record sets: REST, agent tools, history, CSV |
 | `app/mcp_server.py` | this app as an MCP server at `POST /mcp`, Bearer API key |
-| `app/tools/` | tool registry (groups read/research/report/act/subagents, plus coordinate/always); web research with an SSRF guard; MCP client (mcp SDK 2.x, with 1.x fallbacks); tool packs (`tool_packs/*.py`, each off until the owner turns it on) |
+| `app/tools/` | tool registry (groups read/research/report/act/subagents, plus coordinate/always); web research with an SSRF guard; MCP client (mcp SDK 2.x, with 1.x fallbacks; servers belong to a workspace); API packs (`api_packs.py`: a workspace's REST endpoints as tools, set up on the page); tool packs (`tool_packs/*.py`, turned on per workspace) |
 | `static/` | `index.html` (conversation shell), `teams.js` (workspaces UI), `app.js` (sign-in and Settings), `app.css`, `teams.css` |
 | `genui/` | the OpenUI renderer, built by the Dockerfile into `static/genui` |
 | `tests/` | `test_unit.py` and `test_e2e.py` (the whole flow with a scripted model) |

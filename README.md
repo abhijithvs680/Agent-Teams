@@ -22,7 +22,7 @@ mapper, a consent auditor), keeps a `findings` record set up to date, and a dash
   | read         | the board, records, artifacts; read-only MCP | no                                        |
   | research     | web search, page reading (untrusted text)    | no                                        |
   | report       | save records and artifacts                   | only in "manual" workspaces               |
-  | act          | anything outside this app (MCP tools, packs) | your rule per workspace: ask, allow, block |
+  | act          | anything outside this app (MCP, APIs, packs) | your rule per workspace: ask, allow, block |
   | coordinate   | the Leader's planning tools                  | its proposals become cards                |
 
 - **Outside actions**: each workspace has rules for the tools that act outside the app: *ask* (a card before
@@ -42,15 +42,25 @@ docker compose up -d --build
 Open http://localhost:8090. The first account you create is the owner. Postgres runs in the compose stack; set
 `DATABASE_URL` to use another one (the app keeps its tables in the `agent_teams` schema).
 
+## A workspace's tools
+
+Each workspace has its own tools, set up by its owner: Overview → **Manage tools**.
+
+- **MCP servers**: streamable HTTP or SSE (or a local command, for the app's owner, when `MCP_STDIO_ENABLED`).
+  Set per tool whether it is read (runs freely), act (follows Outside actions), high risk, or off.
+- **APIs**: tools that call a web API (REST), with no code: a base address, headers sent with every call, and
+  endpoints (method, path, parameters, what it does). Each endpoint becomes one tool; GET starts as read, the
+  others as act. Calls never follow redirects or reach this machine or link-local addresses.
+- **Tool packs**: Python tools the administrator put in `tool_packs/` (see its README), for what an API or MCP
+  server cannot do. Each starts off in every workspace.
+
+Headers are stored encrypted (`SECRET_KEY`) and never shown again, only their names.
+
 ## Settings
 
 - **API keys**: for other apps and scripts. A key acts as you, and can read and message but cannot manage keys or
   people.
 - **Use from other apps**: the MCP client configuration and REST endpoints.
-- **Connected tools**: MCP servers (streamable HTTP, SSE, or a local command when `MCP_STDIO_ENABLED`). Their
-  headers are stored encrypted. Turn a server on per workspace on its Overview tab, and set per tool whether it
-  is read (runs freely), act (asks), high risk, or off.
-- **Tool packs**: Python tools in `tool_packs/` (see its README), each off until the owner turns it on.
 - **People** (owner): add people, reset passwords, turn accounts off. Each person sees only their own workspaces.
 
 ## This app's MCP server

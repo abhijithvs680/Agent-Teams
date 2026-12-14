@@ -54,6 +54,7 @@
       <div class="bar"><button type="button" class="mode-btn" id="tAttach" title="Attach files · or paste or drop them here · up to 5 files, 50 MB each">＋ Attach</button><div class="hint" id="tHint">Enter to send · approvals wait for you</div><button class="send" id="tSend" type="submit" title="Send"><svg><use href="#i-up"/></svg></button></div></form></div>`;
   const insp = document.createElement('aside'); insp.className = 'insp tinsp'; insp.id = 'tInsp'; insp.hidden = true;
   $('insp').after(main, insp);
+  Outline.attach($('tScroll'), $('tCol'));  // the conversation's messages and headings, an artifact's headings
   const back = el('', 't-back'); back.id = 'tBack'; back.hidden = true;
   document.querySelector('.app > .main').prepend(back);
   $('tSideBtn').onclick = () => $('sideBtn').click();
@@ -440,11 +441,16 @@
 
   function paintTab() {
     const col = $('tCol');
-    if (T.tab === 'conversation') return paintConversation(true);
+    // Drawn whole only when it is new here (another workspace or tab, or a redraw asked for): a refresh after a
+    // change elsewhere (a card for review, a member starting) adds what is new and leaves the reader where they are.
+    if (T.tab === 'conversation') return paintConversation(!T.msgNodes?.size);
     T.msgNodes = new Map();
     if (T.tab === 'review') return paintReview();
     const f = { overview: overviewHtml, team: teamHtml, tasks: tasksHtml, records: recordsHtml, artifacts: artifactsHtml, actions: actionsHtml, activity: activityHtml }[T.tab];
+    // A wide table keeps where it was scrolled to when the tab is drawn again (a row picked, a row added).
+    const wide = [...col.querySelectorAll('.rec-wrap')].map(n => [n.scrollLeft, n.scrollTop]);
     col.innerHTML = f();
+    col.querySelectorAll('.rec-wrap').forEach((n, i) => { if (wide[i]) [n.scrollLeft, n.scrollTop] = wide[i]; });
     if (T.tab === 'records') bindRecords();
   }
 
@@ -494,6 +500,7 @@
     $('tOlder').innerHTML = T.loadingOlder ? '<span class="muted">Loading earlier messages…</span>' : T.hasOlder ? '<button type="button" class="sm" data-older>Load earlier messages</button>' : list.length > 50 ? '<span class="muted">Start of the conversation</span>' : '';
     for (const id of Object.keys(T.stream)) paintStream(id);
     paintLive(); paintWait();
+    if (full) T.pinned = true;  // opened (or drawn whole): stay at the latest message while views load above it
     if (stick || full) $('tScroll').scrollTop = $('tScroll').scrollHeight;
     paintBottomBtn();
   }
@@ -544,6 +551,15 @@
     b.querySelector('span').textContent = T.unseen ? `${T.unseen} new message${T.unseen > 1 ? 's' : ''}` : 'Latest messages';
   }
   $('tBottom').onclick = () => { const s = $('tScroll'); s.scrollTo({ top: s.scrollHeight, behavior: 'smooth' }); T.unseen = 0; };
+  // After a workspace opens, its views, fonts and formulas finish drawing a moment later and push the latest
+  // message down. Until the reader scrolls, clicks or presses a key in the page, it stays in view.
+  new ResizeObserver(() => {
+    if (!T.pinned || T.tab !== 'conversation' || T.agent) return;
+    const s = $('tScroll'); s.scrollTop = s.scrollHeight; paintBottomBtn();
+  }).observe($('tCol'));
+  const unpin = (e) => { if (!e.target.closest?.('#tComposer')) T.pinned = false; };
+  for (const type of ['wheel', 'touchstart', 'mousedown']) $('tScroll').parentElement.addEventListener(type, unpin, { passive: true });
+  document.addEventListener('keydown', (e) => { if (['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(e.key) && !e.target.closest?.('input, textarea, [contenteditable="true"]')) T.pinned = false; });
   $('tScroll').addEventListener('scroll', () => {
     paintBottomBtn();
     if (T.tab === 'conversation' && !T.agent && $('tScroll').scrollTop < 200) loadOlder();
@@ -788,6 +804,146 @@
     $('tModal')?.remove();
     if (T.modalKeys) { document.removeEventListener('keydown', T.modalKeys); T.modalKeys = null; }
   }
+  /* ---------------------------------------------------------------- tools of this workspace
+     MCP servers and API packs belong to this workspace; tool packs (Python, installed by the administrator) are
+     turned on here. Header values are sent once, stored encrypted, and never shown again: only their names. */
+  const KIND_OPTS = [['read', 'Read: runs freely'], ['act', 'Act: follows the rules'], ['high', 'Act, high risk'], ['off', 'Off']];
+  const kindSel = (attr, name, value) => `<select class="t-in" style="width:auto" ${attr}="${esc(name)}">${KIND_OPTS.map(([v, l]) => `<option value="${v}"${v === value ? ' selected' : ''}>${l}</option>`).join('')}</select>`;
+  const headerLines = (text) => { const out = {}; for (const line of (text || '').split('\n')) { const i = line.indexOf(':'); if (i > 0) out[line.slice(0, i).trim()] = line.slice(i + 1).trim(); } return out; };
+  // One parameter per line: name [path|query|body|header] [string|integer|number|boolean|object|array] [required] - description
+  const PLACES = ['path', 'query', 'body', 'header'], TYPES = ['string', 'integer', 'number', 'boolean', 'object', 'array'];
+  function parseParams(text) {
+    return (text || '').split('\n').map(l => l.trim()).filter(Boolean).map(line => {
+      const cut = line.search(/\s[-–—]\s/), head = cut < 0 ? line : line.slice(0, cut), description = cut < 0 ? '' : line.slice(cut + 3).trim();
+      const [name, ...flags] = head.split(/[\s,()]+/).filter(Boolean), p = { name, description };
+      for (const f of flags.map(x => x.toLowerCase())) { if (PLACES.includes(f)) p.in = f; else if (TYPES.includes(f)) p.type = f; else if (f === 'required') p.required = true; }
+      return p;
+    });
+  }
+  const paramsText = (params) => (params || []).map(p => `${p.name} ${p.in} ${p.type}${p.required && p.in !== 'path' ? ' required' : ''}${p.description ? ' - ' + p.description : ''}`).join('\n');
+
+  async function toolsDialog() {
+    T.tools = await tapi(`/workspaces/${T.id}/tools`);
+    modal('Tools for this workspace', '<div class="mb tl-body" id="tlBody"></div>', () => {});
+    $('tModal').querySelector('.t-modal').classList.add('tl-modal');
+    paintTools();
+    const body = $('tlBody');
+    body.addEventListener('click', toolsClick);
+    body.addEventListener('change', toolsChange);
+    body.addEventListener('submit', toolsSubmit);
+  }
+  async function reloadTools() { T.tools = await tapi(`/workspaces/${T.id}/tools`); paintTools(); loadView(); }
+
+  function paintTools(edit) {
+    const d = T.tools, body = $('tlBody'); if (!body) return;
+    const sealNote = d.can.seal ? '' : ' <b>SECRET_KEY is not set on the server, so headers cannot be stored.</b>';
+    const server = (sv) => {
+      const mode = (t) => (sv.disabled_tools || []).includes(t.name) ? 'off' : (sv.read_tools || []).includes(t.name) || t.read_only ? 'read' : (sv.high_tools || []).includes(t.name) || t.destructive ? 'high' : 'act';
+      return `<div class="tl-item" data-sid="${sv.id}"><div class="line"><span class="k"><b>${esc(sv.name)}</b> <span class="chip">${esc(sv.transport)}</span>${sv.enabled ? '' : ' <span class="chip">off</span>'}<br><small class="muted">${esc(sv.url || sv.command)} · ${sv.tools.length} tools${sv.header_names.length ? ' · headers: ' + esc(sv.header_names.join(', ')) : ''}</small>${sv.error ? `<br><small class="tl-err">${esc(sv.error)}</small>` : ''}</span>
+        <label class="sw"><input type="checkbox" data-sv-on="${sv.id}"${sv.enabled ? ' checked' : ''}> on</label><button class="sm" type="button" data-sv-refresh="${sv.id}">Refresh</button><button class="sm" type="button" data-sv-del="${sv.id}">Remove</button></div>
+        ${sv.tools.length ? `<details><summary class="muted">Tools and how each is treated</summary>${sv.tools.map(t => `<div class="line"><span class="k"><code>${esc(t.name)}</code><br><small class="muted">${esc((t.description || '').slice(0, 160))}</small></span>${kindSel('data-toolmode', t.name, mode(t))}</div>`).join('')}<div class="acts"><button class="btn primary sm" type="button" data-sv-modes="${sv.id}">Save</button></div></details>` : ''}</div>`;
+    };
+    const api = (p) => `<div class="tl-item" data-aid="${p.id}"><div class="line"><span class="k"><b>${esc(p.name)}</b> <span class="chip">API</span>${p.enabled ? '' : ' <span class="chip">off</span>'}<br><small class="muted">${esc(p.base_url)} · ${p.endpoints.length} endpoints${p.header_names.length ? ' · headers: ' + esc(p.header_names.join(', ')) : ''}</small></span>
+        <label class="sw"><input type="checkbox" data-api-on="${p.id}"${p.enabled ? ' checked' : ''}> on</label><button class="sm" type="button" data-api-edit="${p.id}">Edit</button><button class="sm" type="button" data-api-del="${p.id}">Remove</button></div>
+        <div class="tl-eps">${p.endpoints.map(e => `<span class="chip" title="${esc(e.description || '')}">${esc(e.method)} ${esc(e.path)} · ${esc(e.kind)}</span>`).join('')}</div></div>`;
+    const editing = edit === 'new' ? { name: '', base_url: '', header_names: [], endpoints: [{ name: '', method: 'GET', path: '/', kind: 'read', description: '', params: [] }] } : d.apis.find(p => p.id === edit);
+    body.innerHTML = `
+      <section class="tl-sec"><h4>MCP servers</h4><p class="muted">Tools from another system's MCP server. Read-only tools run freely for members with Read; the others follow Outside actions (ask, allow or block).${sealNote}</p>
+        ${d.servers.map(server).join('') || '<div class="muted tl-none">None yet.</div>'}
+        <details class="tl-add"${d.servers.length ? '' : ' open'}><summary>Add an MCP server</summary><form class="tl-form" data-form="server">
+          <div class="grid2"><label class="fld"><span>Name</span><input class="t-in" name="name" required maxlength="60" placeholder="e.g. Shop"></label>
+          <label class="fld"><span>Transport</span><select class="t-in" name="transport"><option value="http">Streamable HTTP</option><option value="sse">SSE</option>${d.can.stdio ? '<option value="stdio">Local command</option>' : ''}</select></label></div>
+          <label class="fld"><span>Address</span><input class="t-in" name="url" placeholder="https://example.com/mcp"></label>
+          ${d.can.stdio ? '<div class="grid2"><label class="fld"><span>Command (local only)</span><input class="t-in" name="command" placeholder="npx"></label><label class="fld"><span>Arguments, one per line</span><textarea class="t-in" name="args" rows="2"></textarea></label></div>' : ''}
+          <label class="fld"><span>Headers, one per line (Name: value)</span><textarea class="t-in" name="headers" rows="2" placeholder="Authorization: Bearer …" autocomplete="off" spellcheck="false"></textarea><small class="muted">Stored encrypted and never shown again.</small></label>
+          <div class="acts"><button class="btn primary" type="submit">Add and read its tools</button></div></form></details></section>
+      <section class="tl-sec"><h4>APIs</h4><p class="muted">Tools that call a web API (REST), set up here with no code: each endpoint becomes one tool. GET endpoints start as Read; the others act and follow Outside actions.${sealNote}</p>
+        ${d.apis.map(api).join('') || (editing ? '' : '<div class="muted tl-none">None yet.</div>')}
+        ${editing ? apiForm(editing) : '<div class="acts"><button class="btn" type="button" data-api-new>Add an API</button></div>'}</section>
+      <section class="tl-sec"><h4>Tool packs</h4><p class="muted">Python tools the administrator installed on the server (the tool_packs folder), for what an API or MCP server cannot do. Each starts off in every workspace.</p>
+        ${d.packs.map(p => `<div class="tl-item"><div class="line"><span class="k"><b>${esc(p.name)}</b><br><small class="muted">${p.error ? 'Failed to load: ' + esc(p.error) : esc(p.tools.join(', ') || 'no tools')}</small></span>${p.error ? '' : `<label class="sw"><input type="checkbox" data-pack="${esc(p.name)}"${p.enabled ? ' checked' : ''}> on</label>`}</div></div>`).join('') || '<div class="muted tl-none">None installed.</div>'}</section>
+      <div class="mf"><button type="button" class="btn" data-close-tools>Done</button></div>`;
+    body.querySelector('[data-close-tools]').onclick = closeModal;
+    if (editing) body.querySelector('[data-form="api"] [name=name]')?.focus();
+  }
+
+  function endpointCard(e, i) {
+    return `<div class="tl-ep" data-ep="${i}">
+      <div class="tl-ep-row"><select class="t-in" name="method" aria-label="Method">${['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map(m => `<option${m === e.method ? ' selected' : ''}>${m}</option>`).join('')}</select>
+        <input class="t-in" name="path" value="${esc(e.path)}" placeholder="/orders/{order_id}" aria-label="Path" spellcheck="false">
+        <button type="button" class="icon-btn" data-ep-del title="Remove this endpoint" aria-label="Remove this endpoint">${icon('trash')}</button></div>
+      <div class="grid2"><label class="fld"><span>Tool name</span><input class="t-in" name="ename" value="${esc(e.name)}" placeholder="get_order" spellcheck="false"></label>
+        <label class="fld"><span>Treated as</span>${kindSel('name', 'kind', e.kind)}</label></div>
+      <label class="fld"><span>What it does (the agent reads this)</span><input class="t-in" name="description" value="${esc(e.description)}" placeholder="Read one order by its number"></label>
+      <label class="fld"><span>Parameters, one per line</span><textarea class="t-in" name="params" rows="2" spellcheck="false" placeholder="order_id path integer - The order's number&#10;status query string - Only orders in this state">${esc(paramsText(e.params))}</textarea>
+        <small class="muted">name, then where (path, query, body, header), type (string, integer, number, boolean, object, array), "required", and " - " a description. {name} in the path is a path parameter.</small></label></div>`;
+  }
+  function apiForm(p) {
+    return `<form class="tl-form" data-form="api" data-aid="${p.id || ''}"><b>${p.id ? 'Edit ' + esc(p.name) : 'Add an API'}</b>
+      <div class="grid2"><label class="fld"><span>Name</span><input class="t-in" name="name" required maxlength="60" value="${esc(p.name)}" placeholder="e.g. Shop API"></label>
+      <label class="fld"><span>Base address</span><input class="t-in" name="base_url" required value="${esc(p.base_url)}" placeholder="https://api.example.com/v1" spellcheck="false"></label></div>
+      <label class="fld"><span>Headers sent with every call, one per line (Name: value)</span><textarea class="t-in" name="headers" rows="2" placeholder="Authorization: Bearer …" autocomplete="off" spellcheck="false"></textarea>
+        <small class="muted">Stored encrypted and never shown again.${p.header_names.length ? ` Kept: ${p.header_names.map(h => `<label class="sw"><input type="checkbox" data-drop-header="${esc(h)}"> remove ${esc(h)}</label>`).join(' ')}. A line with the same name replaces it.` : ''}</small></label>
+      <div class="tl-eps-edit">${p.endpoints.map(endpointCard).join('')}</div>
+      <div class="acts" style="justify-content:space-between"><button type="button" class="btn" data-ep-add>${icon('plus')}Add an endpoint</button>
+        <span style="display:flex;gap:8px"><button type="button" class="btn" data-api-cancel>Cancel</button><button class="btn primary" type="submit">${p.id ? 'Save' : 'Add the API'}</button></span></div></form>`;
+  }
+
+  async function toolsClick(e) {
+    const t = e.target, body = $('tlBody');
+    const call = (path, opts) => tapi(`/workspaces/${T.id}` + path, opts);
+    try {
+      if (t.closest('[data-api-new]')) return paintTools('new');
+      const ed = t.closest('[data-api-edit]'); if (ed) return paintTools(Number(ed.dataset.apiEdit));
+      if (t.closest('[data-api-cancel]')) return paintTools();
+      if (t.closest('[data-ep-add]')) {
+        const list = body.querySelector('.tl-eps-edit'), i = list.children.length;
+        list.insertAdjacentHTML('beforeend', endpointCard({ name: '', method: 'GET', path: '/', kind: 'read', description: '', params: [] }, i));
+        list.lastElementChild.querySelector('[name=path]').focus(); return;
+      }
+      const epd = t.closest('[data-ep-del]'); if (epd) { epd.closest('.tl-ep').remove(); return; }
+      const rf = t.closest('[data-sv-refresh]'); if (rf) { rf.disabled = true; rf.textContent = 'Reading…'; await call(`/servers/${rf.dataset.svRefresh}/refresh`, { method: 'POST' }); return reloadTools(); }
+      const sd = t.closest('[data-sv-del]'); if (sd) { if (!confirm('Remove this MCP server from the workspace? Members lose its tools; its stored headers are deleted. You can add it again later.')) return; await call(`/servers/${sd.dataset.svDel}`, { method: 'DELETE' }); return reloadTools(); }
+      const ad = t.closest('[data-api-del]'); if (ad) { if (!confirm('Remove this API from the workspace? Members lose its tools; its endpoints and stored headers are deleted.')) return; await call(`/apis/${ad.dataset.apiDel}`, { method: 'DELETE' }); return reloadTools(); }
+      const sm = t.closest('[data-sv-modes]'); if (sm) {
+        const item = sm.closest('[data-sid]'), read = [], high = [], off = [];
+        item.querySelectorAll('[data-toolmode]').forEach(s => { const n = s.dataset.toolmode; if (s.value === 'read') read.push(n); if (s.value === 'high') high.push(n); if (s.value === 'off') off.push(n); });
+        const sv = T.tools.servers.find(x => String(x.id) === item.dataset.sid);
+        await call(`/servers/${sv.id}`, { method: 'PATCH', body: JSON.stringify({ name: sv.name, transport: sv.transport, url: sv.url, command: sv.command, args: sv.args, enabled: sv.enabled, read_tools: read, high_tools: high, disabled_tools: off }) });
+        return reloadTools();
+      }
+    } catch (err) { alert(err.message); reloadTools(); }
+  }
+  async function toolsChange(e) {
+    const t = e.target, call = (path, opts) => tapi(`/workspaces/${T.id}` + path, opts);
+    try {
+      if (t.dataset.pack) { await call(`/packs/${encodeURIComponent(t.dataset.pack)}`, { method: 'PUT', body: JSON.stringify({ enabled: t.checked }) }); return reloadTools(); }
+      if (t.dataset.svOn) {
+        const sv = T.tools.servers.find(x => String(x.id) === t.dataset.svOn);
+        await call(`/servers/${sv.id}`, { method: 'PATCH', body: JSON.stringify({ name: sv.name, transport: sv.transport, url: sv.url, command: sv.command, args: sv.args, enabled: t.checked, read_tools: sv.read_tools, high_tools: sv.high_tools, disabled_tools: sv.disabled_tools }) });
+        return reloadTools();
+      }
+      if (t.dataset.apiOn) { await call(`/apis/${t.dataset.apiOn}`, { method: 'PATCH', body: JSON.stringify({ enabled: t.checked }) }); return reloadTools(); }
+    } catch (err) { alert(err.message); reloadTools(); }
+  }
+  async function toolsSubmit(e) {
+    e.preventDefault();
+    const f = e.target, btn = f.querySelector('[type=submit]'), call = (path, opts) => tapi(`/workspaces/${T.id}` + path, opts);
+    btn.disabled = true;
+    try {
+      if (f.dataset.form === 'server') {
+        await call('/servers', { method: 'POST', body: JSON.stringify({ name: f.name.value.trim(), transport: f.transport.value, url: f.url.value.trim(), command: f.command?.value.trim() || '', args: (f.args?.value || '').split('\n').map(x => x.trim()).filter(Boolean), headers: headerLines(f.headers.value) }) });
+      } else {
+        const headers = headerLines(f.headers.value);
+        f.querySelectorAll('[data-drop-header]:checked').forEach(c => { if (!(c.dataset.dropHeader in headers)) headers[c.dataset.dropHeader] = ''; });
+        const endpoints = [...f.querySelectorAll('.tl-ep')].map(c => ({ name: c.querySelector('[name=ename]').value.trim(), method: c.querySelector('[name=method]').value, path: c.querySelector('[name=path]').value.trim(), kind: c.querySelector('[name=kind]').value, description: c.querySelector('[name=description]').value.trim(), params: parseParams(c.querySelector('[name=params]').value) }));
+        const payload = JSON.stringify({ name: f.name.value.trim(), base_url: f.base_url.value.trim(), headers, endpoints });
+        await (f.dataset.aid ? call(`/apis/${f.dataset.aid}`, { method: 'PATCH', body: payload }) : call('/apis', { method: 'POST', body: payload }));
+      }
+      await reloadTools();
+    } catch (err) { alert(err.message); btn.disabled = false; }
+  }
+
   const chipToggle = (root) => root.querySelectorAll('[data-g]').forEach(b => b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')));
 
   function addMemberPopup() {
@@ -984,8 +1140,11 @@
     if (!p || p.set !== s.slug) return head + '<div class="muted">Loading rows…</div>' + extra;
     if (!p.rows.length) return head + `<div class="rv-empty">${T.recSearch ? 'No rows match.' : 'No rows yet. Members with the report group add them as they work.'}</div>` + extra;
     const cell = (f, v) => v === null || v === undefined ? '' : f.type === 'url' ? `<a href="${esc(v)}" target="_blank" rel="noopener noreferrer">${esc(v)}</a>` : Array.isArray(v) ? v.map(x => `<span class="chip">${esc(x)}</span>`).join(' ') : typeof v === 'object' ? `<code>${esc(JSON.stringify(v))}</code>` : typeof v === 'boolean' ? (v ? 'yes' : 'no') : esc(String(v));
-    const table = `<div class="rec-wrap"><table class="rec"><thead><tr><th>#</th>${s.fields.map(f => `<th title="${esc(f.description || f.type)}">${esc(f.name)}</th>`).join('')}<th>By</th><th>Updated</th></tr></thead><tbody>
-      ${p.rows.map(r => `<tr data-recrow="${r.id}"${T.sel.row === r.id ? ' class="on"' : ''}><td>${r.id}</td>${s.fields.map(f => `<td>${cell(f, r[f.name])}</td>`).join('')}<td>${esc(r._meta.updated_by)}</td><td>${ago(r._meta.updated)}${r._meta.version > 1 ? ` · v${r._meta.version}` : ''}</td></tr>`).join('')}</tbody></table></div>`;
+    // Each column is as wide as its kind of value needs (short values on one line, text at a readable width); a long
+    // value shows its first lines here and in full in the row's panel. Wider than the page: the table scrolls.
+    const kind = f => ['number', 'integer', 'boolean', 'date', 'datetime', 'choice'].includes(f.type) ? 'short' : f.type === 'url' || f.type === 'email' ? 'link' : f.type === 'long_text' || f.type === 'json' ? 'long' : 'text';
+    const table = `<div class="rec-wrap"><table class="rec"><thead><tr><th>#</th>${s.fields.map(f => `<th class="k-${kind(f)}" title="${esc(f.description || f.type)}">${esc(f.name)}</th>`).join('')}<th>By</th><th>Updated</th></tr></thead><tbody>
+      ${p.rows.map(r => `<tr data-recrow="${r.id}"${T.sel.row === r.id ? ' class="on"' : ''}><td>${r.id}</td>${s.fields.map(f => `<td class="k-${kind(f)}"><div class="cv">${cell(f, r[f.name])}</div></td>`).join('')}<td class="k-short">${esc(r._meta.updated_by)}</td><td class="k-short">${ago(r._meta.updated)}${r._meta.version > 1 ? ` · v${r._meta.version}` : ''}</td></tr>`).join('')}</tbody></table></div>`;
     const pager = `<div class="cv-more"><span class="muted">${p.offset + 1}–${p.offset + p.rows.length} of ${p.total}</span>${p.offset ? '<button type="button" class="sm" data-recprev>Previous</button>' : ''}${p.offset + p.rows.length < p.total ? '<button type="button" class="sm" data-recnext>Next</button>' : ''}</div>`;
     return head + table + pager + extra;
   }
@@ -1021,8 +1180,13 @@
   function recordPanel() {
     const p = T.recPage, r = p?.rows.find(x => x.id === T.sel.row); if (!r) return '';
     const s = T.ws.records.find(x => x.slug === p.set); if (!s) return '';
-    const val = (v) => v === null || v === undefined ? '–' : typeof v === 'object' ? JSON.stringify(v) : v;
-    return box(`Row #${r.id}`, s.fields.map(f => line(f.name, val(r[f.name]))).join('') + line('Added by', r._meta.created_by) + line('Changed by', r._meta.updated_by) + line('Version', r._meta.version) + line('Updated', ago(r._meta.updated))) +
+    // Each value in full, under its name: the table shows only the first lines of long text.
+    const val = (f, v) => v === null || v === undefined || v === '' ? '<span class="muted">–</span>'
+      : f.type === 'url' && /^https?:\/\//i.test(String(v)) ? `<a href="${esc(v)}" target="_blank" rel="noopener noreferrer">${esc(v)}</a>`
+      : Array.isArray(v) ? v.map(x => `<span class="chip">${esc(typeof x === 'object' ? JSON.stringify(x) : x)}</span>`).join(' ')
+      : typeof v === 'object' ? `<code>${esc(JSON.stringify(v, null, 2))}</code>` : typeof v === 'boolean' ? (v ? 'yes' : 'no') : esc(String(v));
+    const field = (f, v) => `<div class="fld"><span class="k" title="${esc(f.description || f.type)}">${esc(f.name)}</span><div class="v">${val(f, v)}</div></div>`;
+    return box(`Row #${r.id}`, s.fields.map(f => field(f, r[f.name])).join('') + line('Added by', r._meta.created_by) + line('Changed by', r._meta.updated_by) + line('Version', r._meta.version) + line('Updated', ago(r._meta.updated))) +
       `<div class="box" id="tRowHist"><h4><span>History</span></h4><div class="muted">Loading…</div></div>`;
   }
   async function loadRowHistory(id) {
@@ -1136,15 +1300,14 @@
         `<div class="rowf" style="margin-top:8px"><button type="button" class="undo-btn" data-pause title="${w.paused ? 'Queued work runs, and tasks that were stopped pick up from their last saved step' : 'Every member stops now; nothing starts until you start it again'}">${w.paused ? 'Start again' : 'Stop all work'}</button><button type="button" class="undo-btn" data-delws>${icon('trash')}Delete</button></div>`));
       const open = T.ws.approvals.filter(a => a.status === 'open');
       if (open.length) parts.push(box(`Waiting for you · ${open.length}`, open.map(a => `<div class="chg"><span class="tx"><b>${esc(a.requested_by)}</b><span class="clamp3" title="${esc(a.summary)}">${esc(a.summary)}</span></span><button type="button" class="sm" data-card="${a.id}">Open</button></div>`).join('')));
-      const servers = T.meta.servers || [];
-      parts.push(box('Connected tools', servers.length ? servers.map(sv => `<label class="line" style="cursor:pointer"><span class="k">${esc(sv.name)} <span class="muted">· ${sv.tools} tools${sv.enabled ? '' : ' · off'}</span></span><input type="checkbox" data-server="${sv.id}"${(T.ws.mcp || []).includes(sv.id) ? ' checked' : ''} style="margin-left:auto"></label>`).join('') + '<div class="muted" style="font-size:12px;margin-top:4px">Members with Read use read-only tools; the rest follow Outside actions below.</div>'
-        : '<div class="muted">No MCP servers yet. The owner adds them in Settings.</div>'));
+      const nTools = Number(T.ws.connected || 0);
+      parts.push(box('Tools', `<div class="muted" style="font-size:13px">${nTools ? `${nTools} connected here` : 'Built-in tools only'}. Add MCP servers and APIs for this workspace, or turn on a tool pack.</div><div class="rowf" style="margin-top:8px"><button type="button" class="undo-btn" data-tools>${icon('plus')}Manage tools</button></div>`));
       const RULES = [['ask', 'Ask me'], ['allow', 'Allow'], ['block', 'Block']];
       const ruleSel = (tool, value, withDefault) => `<select class="t-in" style="width:auto;margin-left:auto" data-rule="${esc(tool)}" aria-label="Rule">${withDefault ? `<option value=""${value === '' ? ' selected' : ''}>Default</option>` : ''}${RULES.map(([v, l]) => `<option value="${v}"${v === value ? ' selected' : ''}>${l}</option>`).join('')}</select>`;
       const acts = T.ws.acts || [];
       parts.push(box('Outside actions', `<div class="line"><span class="k">Default</span>${ruleSel('*', T.ws.default_rule || 'ask', false)}</div>`
         + acts.map(t => `<div class="line"><span class="k" title="${esc(t.name)}">${esc(t.label)}${t.risk === 'high' ? ' <span class="chip">high risk</span>' : ''}</span>${ruleSel(t.name, t.own ? t.rule : '', true)}</div>`).join('')
-        + `<div class="muted" style="font-size:12px;margin-top:4px">${acts.length ? 'Ask me: a card before each call. Allow: runs without asking, still logged under Actions. Block: members never get it.' : 'No tool here acts outside this app yet: connect one above, or turn on a tool pack in Settings.'}</div>`));
+        + `<div class="muted" style="font-size:12px;margin-top:4px">${acts.length ? 'Ask me: a card before each call. Allow: runs without asking, still logged under Actions. Block: members never get it.' : 'No tool here acts outside this app yet: add one with Manage tools above.'}</div>`));
     }
     if (tab !== 'actions' && tab !== 'activity' && tab !== 'records' && !(tab === 'artifacts' && T.sel.artifact)) parts.push(recentChanges());
     insp.innerHTML = parts.join('');
@@ -1236,6 +1399,7 @@
     if (t.closest('[data-rmm]')) { const m = memberById(T.sel.member); if (confirm(`Remove ${m.name} from the team? Its unfinished tasks go back to the backlog. Its conversation stays readable.`)) { await tapi(`/workspaces/${T.id}/members/${m.id}`, { method: 'DELETE' }); T.sel.member = null; await loadView(); } return; }
     const ts = t.closest('[data-tstatus]'); if (ts) { await patch(`/workspaces/${T.id}/tasks/${T.sel.task}`, { status: ts.dataset.tstatus }).catch(err => alert(err.message)); await loadView(); return; }
     const cr = t.closest('[data-cancelrun]'); if (cr) { await post(`/workspaces/${T.id}/runs/${cr.dataset.cancelrun}/cancel`); await loadView(); return; }
+    if (t.closest('[data-tools]')) { toolsDialog(); return; }
     if (t.closest('[data-pause]')) {
       const stop = !T.ws.ws.paused;
       if (stop && !confirm('Stop all work in this workspace now? Every running member stops; nothing starts until you press Start again.')) return;
@@ -1248,12 +1412,6 @@
     }
   });
   insp.addEventListener('change', async (e) => {
-    const sv = e.target.closest('[data-server]');
-    if (sv) {
-      const ids = [...insp.querySelectorAll('[data-server]')].filter(x => x.checked).map(x => Number(x.dataset.server));
-      try { await tapi(`/workspaces/${T.id}/tools`, { method: 'PUT', body: JSON.stringify({ server_ids: ids }) }); await loadView(); } catch (err) { alert(err.message); }
-      return;
-    }
     const rl = e.target.closest('[data-rule]');
     if (rl) {
       try { await tapi(`/workspaces/${T.id}/rules`, { method: 'PUT', body: JSON.stringify({ tool: rl.dataset.rule, rule: rl.value || null }) }); } catch (err) { alert(err.message); }

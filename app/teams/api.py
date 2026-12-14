@@ -13,8 +13,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import auth, records
-from ..tools import mcp_client, packs, registry
+from .. import auth, records, settings, vault
+from ..tools import api_packs, mcp_client, packs, registry
 from . import events, permissions, runs, store
 
 log = logging.getLogger("agent_teams.api")
@@ -84,8 +84,8 @@ class DecideIn(BaseModel):
     name: str | None = Field(default=None, max_length=80)
 
 
-class ToolsIn(BaseModel):
-    server_ids: list[int] = Field(default_factory=list, max_length=50)
+class PackIn(BaseModel):
+    enabled: bool
 
 
 class RuleIn(BaseModel):
@@ -251,11 +251,16 @@ async def _name(ws: dict, goal: str) -> None:
         log.exception("naming workspace %s failed", ws["id"])
 
 
+async def connected_tools(workspace_id: str) -> list:
+    """The workspace's own tools: its MCP servers' and its API packs'."""
+    return [*await mcp_client.for_workspace(workspace_id), *await api_packs.for_workspace(workspace_id)]
+
+
 async def workspace_tools(workspace_id: str) -> list:
-    """Registry entries this workspace's members can be given: built-in, tool packs that are on, connected MCP."""
-    on = await packs.enabled()
+    """Registry entries this workspace's members can be given: built-in, tool packs on here, its own tools."""
+    on = await packs.enabled(workspace_id)
     static = [e for e in registry.STATIC.values() if not e.source.startswith("pack:") or e.source.split(":", 1)[1] in on]
-    return [*static, *await mcp_client.for_workspace(workspace_id)]
+    return [*static, *await connected_tools(workspace_id)]
 
 
 async def act_tools(workspace_id: str) -> list[dict]:
@@ -341,9 +346,7 @@ def make_router(hooks: dict) -> APIRouter:
                 "stages": [{"id": s, "label": store.STAGE_LABEL[s]} for s in store.STAGES],
                 "profiles": [{"id": p, "label": hooks["profile_label"](p)} for p in hooks["profiles"]],
                 "default_profile": hooks["default_profile"], "small_profile": hooks["small_profile"],
-                "max_runs": store.MAX_RUNS_LIMIT, "record_types": records.TYPES,
-                "servers": [{"id": x["id"], "name": x["name"], "enabled": x["enabled"], "tools": len(x["tools"])}
-                            for x in await mcp_client.servers()]}
+                "max_runs": store.MAX_RUNS_LIMIT, "record_types": records.TYPES}
     @r.get("/workspaces")
     async def listing(request: Request):
         ctx = await who(request)
@@ -417,13 +420,102 @@ def make_router(hooks: dict) -> APIRouter:
 
     @r.get("/workspaces/{workspace_id}/tools")
     async def tools(workspace_id: str, request: Request):
-        """The tools this workspace's members can be given: built-in, tool packs that are on, and the connected
-        MCP servers' tools; with the servers attached to it."""
-        await mine(request, workspace_id)
+        """What this workspace's members can be given (built-in, tool packs on here, its MCP servers and API
+        packs), the act tools with their rules, and the workspace's own servers, API packs and tool packs."""
+        ctx, _ = await mine(request, workspace_id)
         rules = await store.action_rules(workspace_id)
-        return {"servers": await mcp_client.attached(workspace_id),
-                "tools": registry.catalog(await workspace_tools(workspace_id)),
-                "acts": await act_tools(workspace_id), "default_rule": rules.get("*", "ask")}
+        return {"tools": registry.catalog(await workspace_tools(workspace_id)),
+                "acts": await act_tools(workspace_id), "default_rule": rules.get("*", "ask"),
+                "servers": await mcp_client.servers(workspace_id), "apis": await api_packs.listing(workspace_id),
+                "packs": await packs.listing(workspace_id),
+                "can": {"stdio": settings.MCP_STDIO_ENABLED and ctx.is_owner, "seal": vault.can_seal()}}
+
+    async def tools_changed(ws: dict, text: str) -> None:
+        mcp_client.forget(ws["id"])
+        await store.event(ws["id"], "tools", text, "you")
+        await runs.notify_lead(ws, f"The user changed the workspace's tools: {text}. Members with the read or act"
+                                   " group can use the tools of their groups.")
+        runs.publish_ws(ws, "workspace")
+
+    def bad(e: Exception) -> HTTPException:
+        return HTTPException(404 if isinstance(e, LookupError) else 400, str(e))
+
+    @r.post("/workspaces/{workspace_id}/servers", status_code=201)
+    async def add_server(workspace_id: str, body: dict, request: Request):
+        ctx, ws = await mine(request, workspace_id)
+        try:
+            out = await mcp_client.save(body, ctx.uid, workspace_id, local_ok=ctx.is_owner)
+        except (ValueError, LookupError) as e:
+            raise bad(e)
+        await tools_changed(ws, f"added the MCP server {out['name']} ({len(out['tools'])} tools)")
+        return out
+
+    @r.patch("/workspaces/{workspace_id}/servers/{server_id}")
+    async def change_server(workspace_id: str, server_id: int, body: dict, request: Request):
+        ctx, ws = await mine(request, workspace_id)
+        try:
+            out = await mcp_client.save(body, ctx.uid, workspace_id, server_id, local_ok=ctx.is_owner)
+        except (ValueError, LookupError) as e:
+            raise bad(e)
+        await tools_changed(ws, f"changed the MCP server {out['name']}" + ("" if out["enabled"] else " (off)"))
+        return out
+
+    @r.post("/workspaces/{workspace_id}/servers/{server_id}/refresh")
+    async def refresh_server(workspace_id: str, server_id: int, request: Request):
+        _, ws = await mine(request, workspace_id)
+        if not await mcp_client.owned(workspace_id, server_id):
+            raise HTTPException(404, "Server not found")
+        return await mcp_client.refresh(server_id)
+
+    @r.delete("/workspaces/{workspace_id}/servers/{server_id}")
+    async def delete_server(workspace_id: str, server_id: int, request: Request):
+        _, ws = await mine(request, workspace_id)
+        found = [x for x in await mcp_client.servers(workspace_id) if x["id"] == server_id]
+        if not found:
+            raise HTTPException(404, "Server not found")
+        await mcp_client.delete(workspace_id, server_id)
+        await tools_changed(ws, f"removed the MCP server {found[0]['name']}")
+        return {"ok": True}
+
+    @r.post("/workspaces/{workspace_id}/apis", status_code=201)
+    async def add_api(workspace_id: str, body: dict, request: Request):
+        ctx, ws = await mine(request, workspace_id)
+        try:
+            out = await api_packs.save(body, ctx.uid, workspace_id)
+        except (ValueError, LookupError, TypeError) as e:
+            raise bad(e)
+        await tools_changed(ws, f"added the API pack {out['name']} ({len(out['endpoints'])} endpoints)")
+        return out
+
+    @r.patch("/workspaces/{workspace_id}/apis/{pack_id}")
+    async def change_api(workspace_id: str, pack_id: int, body: dict, request: Request):
+        ctx, ws = await mine(request, workspace_id)
+        try:
+            out = await api_packs.save(body, ctx.uid, workspace_id, pack_id)
+        except (ValueError, LookupError, TypeError) as e:
+            raise bad(e)
+        await tools_changed(ws, f"changed the API pack {out['name']}" + ("" if out["enabled"] else " (off)"))
+        return out
+
+    @r.delete("/workspaces/{workspace_id}/apis/{pack_id}")
+    async def delete_api(workspace_id: str, pack_id: int, request: Request):
+        _, ws = await mine(request, workspace_id)
+        found = [x for x in await api_packs.listing(workspace_id) if x["id"] == pack_id]
+        if not found:
+            raise HTTPException(404, "API pack not found")
+        await api_packs.delete(workspace_id, pack_id)
+        await tools_changed(ws, f"removed the API pack {found[0]['name']}")
+        return {"ok": True}
+
+    @r.put("/workspaces/{workspace_id}/packs/{name}")
+    async def set_pack(workspace_id: str, name: str, body: PackIn, request: Request):
+        _, ws = await mine(request, workspace_id)
+        try:
+            await packs.set_enabled(workspace_id, name, body.enabled)
+        except ValueError as e:
+            raise HTTPException(404, str(e))
+        await tools_changed(ws, f"turned the tool pack {name} {'on' if body.enabled else 'off'}")
+        return {"ok": True}
 
     @r.put("/workspaces/{workspace_id}/rules")
     async def set_rule_api(workspace_id: str, body: RuleIn, request: Request):
@@ -433,17 +525,6 @@ def make_router(hooks: dict) -> APIRouter:
             return {"ok": True, "text": await set_rule(ws, body.tool, body.rule)}
         except store.Refused as e:
             raise HTTPException(400, str(e))
-
-    @r.put("/workspaces/{workspace_id}/tools")
-    async def set_tools(workspace_id: str, body: ToolsIn, request: Request):
-        _, ws = await mine(request, workspace_id)
-        await mcp_client.attach(workspace_id, body.server_ids)
-        names = [x["name"] for x in await mcp_client.servers() if x["id"] in body.server_ids]
-        await store.event(workspace_id, "tools", "connected tools: " + (", ".join(names) or "none"), "you")
-        await runs.notify_lead(ws, "The user changed the workspace's connected tools: " + (", ".join(names) or "none")
-                               + ". Members with the read or act group can use them.")
-        runs.publish_ws(ws, "workspace")
-        return {"ok": True}
 
     # ---------------------------------------------------------------- workspaces
 

@@ -98,7 +98,8 @@ textarea.t-in { resize: vertical; }
 .mst { flex: none; font-size: 11.5px; line-height: 20px; padding: 0 10px; border-radius: 999px; background: var(--hover); color: var(--muted); white-space: nowrap; }
 .mst.run { background: var(--accent-soft); color: var(--accent); } .mst.wait { background: rgba(217, 164, 65, .18); color: var(--warn); }
 .mst.ok { background: rgba(47, 138, 87, .12); color: var(--ok); } .mst.bad { background: rgba(194, 65, 45, .12); color: var(--bad); }
-.board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+/* columns keep room for a readable card; a narrow page scrolls the board sideways instead of squeezing it */
+.board { display: grid; grid-template-columns: repeat(4, minmax(170px, 1fr)); gap: 10px; overflow-x: auto; }
 .board .colh { font-size: 12px; color: var(--muted); }
 .tcard { display: block; width: 100%; text-align: left; border: 1px solid var(--line); background: var(--panel); border-radius: 10px; padding: 8px 10px; color: var(--ink); }
 .tcard:hover { background: var(--raise); } .tcard.on { border-color: var(--accent); }
@@ -127,7 +128,7 @@ textarea.t-in { resize: vertical; }
 .t-empty h2 { font-size: 24px; font-weight: 500; margin: 0 0 6px; }
 .t-empty p { color: var(--muted); margin: 0 0 18px; }
 .t-empty .form { text-align: left; }
-@media (max-width: 900px) { .board, .grid4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 900px) { .grid4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .tmain[hidden], .tinsp[hidden], #tSide[hidden], .t-back[hidden] { display: none !important; }
 
 /* New-workspace goal box: the Builder's message box, with the task attachable as files */
@@ -331,3 +332,35 @@ button.is-busy::before { content: ""; display: inline-block; width: 12px; height
   border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: tSpin .7s linear infinite; }
 @keyframes tSpin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { button.is-busy::before { animation-duration: 2s; } }
+/* a record row in the side panel: each field's name, then its whole value */
+.box .fld { padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 13px; min-width: 0; }
+.box .fld:last-of-type { border-bottom: 0; }
+.box .fld .k { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
+.box .fld .v { color: var(--ink); line-height: 1.5; white-space: pre-wrap; overflow-wrap: break-word; }
+.box .fld .v a { word-break: break-all; }
+.box .fld .v code { display: block; white-space: pre-wrap; font-size: 11.5px; }
+
+/* Tools for this workspace: MCP servers, APIs, tool packs */
+.t-modal.tl-modal { width: min(820px, 100%); }
+.tl-body { gap: 18px !important; }
+.tl-sec { display: flex; flex-direction: column; gap: 8px; }
+.tl-sec h4 { margin: 0; font-size: 14px; font-weight: 600; }
+.tl-sec > p { margin: 0; font-size: 12.5px; line-height: 1.5; }
+.tl-none { font-size: 13px; }
+.tl-item { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; }
+.tl-item .line, .tl-form .line { display: flex; align-items: center; gap: 8px; }
+.tl-item .line .k { flex: 1; min-width: 0; font-size: 13px; overflow-wrap: break-word; }
+.tl-item .line .k small { word-break: break-all; }
+.tl-item details summary { cursor: pointer; font-size: 12.5px; }
+.tl-item details .line { padding: 6px 0; border-top: 1px solid var(--line); }
+.tl-err { color: var(--bad); }
+.tl-eps { display: flex; flex-wrap: wrap; gap: 4px; }
+.tl-eps .chip { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
+.tl-add > summary { cursor: pointer; font-size: 13px; color: var(--ink-2); padding: 4px 0; }
+.tl-form { border: 1px solid var(--line-2); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; background: var(--raise); }
+.tl-form .acts, .tl-sec > .acts { display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
+.tl-eps-edit { display: flex; flex-direction: column; gap: 10px; }
+.tl-ep { border: 1px dashed var(--line-2); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.tl-ep-row { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.tl-ep-row input[name=path], .tl-ep textarea { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+.tl-body > .mf { margin-top: 0; }

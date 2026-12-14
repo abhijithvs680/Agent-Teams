@@ -60,8 +60,9 @@ def _views_section() -> str:
     if not path.is_file():
         return ""
     return ("\n\n## Views in chat\nYour text is shown as markdown in the workspace conversation. A reply may also carry "
-            "one view drawn with OpenUI: put its program in a fenced ```openui-lang block. The rest of this section is "
-            "the language and the components you can use, for replies to the user and artifact documents only.\n\n"
+            "one view drawn with OpenUI: put its program in a fenced ```openui-lang block. Use one where a table, chart, "
+            "diagram or cards say it better than prose: in replies, task reports and artifact documents. The rest of "
+            "this section is the language and the components you can use.\n\n"
             + path.read_text(encoding="utf-8"))
 
 
@@ -131,8 +132,7 @@ def build_graph(checkpointer, *, resolve_tools, team_prompt, team_guard=None, on
         if sum(isinstance(m, AIMessage) for m in state["messages"][_turn_start(state["messages"]):]) >= team["max_steps"]:
             return {}
         system = SYSTEM + "\n\n" + await team_prompt(team)
-        if team.get("lead"):  # only the Leader writes to the user; members' text is working notes
-            system += VIEWS
+        system += VIEWS  # every member: the Leader's replies, a member's own conversation, reports and artifacts
         tools = [t for t, _ in (await specs(config)).values()]
         history = await refs.for_model(_history(state["messages"]))
         reply = await llm_for(profile[role], tools).ainvoke([SystemMessage(system), *history], config)

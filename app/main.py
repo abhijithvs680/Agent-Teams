@@ -20,11 +20,10 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
-from pydantic import BaseModel
 
 from . import auth, db as pg, mcp_server, records, settings, vault
 from .engine import graph as engine, models, refs, runner
-from .tools import mcp_client, packs, registry, web  # noqa: F401 - web registers the research tools
+from .tools import api_packs, mcp_client, packs, registry, web  # noqa: F401 - web registers the research tools
 from .teams import api as teams_api, claims, remote, runs, store, tools as team_tools  # noqa: F401
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -37,11 +36,12 @@ registry.add(engine.request_decision, "always", source="engine", label="Ask for 
 # ------------------------------------------------------------------------------------------- tools of a run
 
 async def resolve_tools(config) -> list[tuple]:
-    """The tools of the member whose run this is: its groups' static tools (packs only when on), the always set,
-    the Leader's coordinate tools, and the workspace's connected MCP tools of its groups."""
+    """The tools of the member whose run this is: its groups' static tools (packs only when on in its workspace),
+    the always set, the Leader's coordinate tools, and the workspace's MCP servers' and API packs' tools of its
+    groups."""
     team = config["configurable"]["team"]
-    on = await packs.enabled()
-    entries = registry.entries_for(team["groups"], team["lead"], await mcp_client.for_workspace(team["ws"]))
+    on = await packs.enabled(team["ws"])
+    entries = registry.entries_for(team["groups"], team["lead"], await teams_api.connected_tools(team["ws"]))
     rules = await store.action_rules(team["ws"])
     out = []
     for e in entries:
@@ -117,6 +117,7 @@ async def lifespan(app: FastAPI):
             await db.execute(statement)
         await mcp_client.create_tables(db)
         await packs.create_tables(db)
+        await api_packs.create_tables(db)
         await runner.create_tables(db)
         await remote.create_tables(db)
         refs.db = db
@@ -184,7 +185,9 @@ async def index():
     html = (settings.STATIC_DIR / "index.html").read_text(encoding="utf-8")
     for name in ("app.js", "app.css", "teams.js", "teams.css", "presentation.js"):
         html = html.replace(f'"/static/{name}"', f'"/static/{name}?v={_version(name)}"')
-    html = html.replace("window.GENUI_VERSION || '1'", f"'{_version('genui/genui.js')}'")
+    # One version for the views' script and stylesheet: a change to either loads both fresh.
+    genui = hashlib.sha256((_version("genui/genui.js") + _version("genui/genui.css")).encode()).hexdigest()[:16]
+    html = html.replace("window.GENUI_VERSION || '1'", f"'{genui}'")
     html = html.replace("{{APP_NAME}}", settings.APP_NAME)
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
@@ -207,10 +210,6 @@ async def me(request: Request):
 
 # ------------------------------------------------------------------------------------------- settings (owner)
 
-class PackIn(BaseModel):
-    enabled: bool
-
-
 @app.get("/api/settings")
 async def settings_view(request: Request):
     who = await auth.require(request)
@@ -219,55 +218,11 @@ async def settings_view(request: Request):
            "research": {"search": web.search_provider(), "browser": settings.BROWSER_ENABLED},
            "remote": {"configured": remote.configured(), "public_url": bool(settings.PUBLIC_URL)},
            "secrets_sealed": vault.can_seal(), "stdio": settings.MCP_STDIO_ENABLED,
-           "tools": registry.catalog(), "packs": await packs.listing(), "servers": await mcp_client.servers()}
-    if not who.is_owner:
-        out["servers"] = [{k: s[k] for k in ("id", "name", "enabled", "tools")} for s in out["servers"]]
+           "tools": registry.catalog(), "packs": [{"name": n, **i} for n, i in sorted(packs.LOADED.items())]}
     return out
 
 
-@app.post("/api/settings/servers", status_code=201)
-async def add_server(body: dict, request: Request):
-    who = await auth.require_owner(request)
-    try:
-        return await mcp_client.save(body, who.uid)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-
-
-@app.patch("/api/settings/servers/{server_id}")
-async def change_server(server_id: int, body: dict, request: Request):
-    who = await auth.require_owner(request)
-    if not await store.one("SELECT 1 AS x FROM mcp_servers WHERE id=?", (server_id,)):
-        raise HTTPException(404, "Server not found")
-    try:
-        return await mcp_client.save(body, who.uid, server_id)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-
-
-@app.post("/api/settings/servers/{server_id}/refresh")
-async def refresh_server(server_id: int, request: Request):
-    await auth.require_owner(request)
-    if not await store.one("SELECT 1 AS x FROM mcp_servers WHERE id=?", (server_id,)):
-        raise HTTPException(404, "Server not found")
-    return await mcp_client.refresh(server_id)
-
-
-@app.delete("/api/settings/servers/{server_id}")
-async def delete_server(server_id: int, request: Request):
-    await auth.require_owner(request)
-    await mcp_client.delete(server_id)
-    return {"ok": True}
-
-
-@app.put("/api/settings/packs/{name}")
-async def set_pack(name: str, body: PackIn, request: Request):
-    await auth.require_owner(request)
-    try:
-        await packs.set_enabled(name, body.enabled)
-    except ValueError as e:
-        raise HTTPException(404, str(e))
-    return {"ok": True}
+# MCP servers, API packs and which tool packs are on belong to each workspace: see teams/api.py.
 
 
 # ------------------------------------------------------------------------------------------- routers

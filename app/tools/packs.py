@@ -15,7 +15,8 @@ group in `metadata` (default "read"), for example
 
 A tool in "act" (effects outside this app) waits for the user's approval on every call; add "risk": "high" to
 also ask for confirmation. Packs are code that runs inside this app: only the deployment's administrator puts
-them in the folder, and the owner turns each one on in Settings (they start off).
+them in the folder. Each workspace's owner turns a pack on for that workspace (its Tools dialog); they start off.
+Tools that call a web API need no code: a workspace defines those as an API pack (api_packs.py).
 """
 from __future__ import annotations
 
@@ -37,8 +38,15 @@ LOADED: dict[str, dict] = {}  # pack name -> {"tools": [names], "error": str | N
 async def create_tables(db) -> None:
     global DB
     DB = db
+    # tool_packs held one switch for the whole app; a pack is now turned on per workspace (workspace_packs).
     await db.execute("CREATE TABLE IF NOT EXISTS tool_packs (name TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL,"
                      " changed DOUBLE PRECISION NOT NULL)")
+    await db.execute("CREATE TABLE IF NOT EXISTS workspace_packs (workspace_id TEXT NOT NULL, name TEXT NOT NULL,"
+                     " changed DOUBLE PRECISION NOT NULL, PRIMARY KEY (workspace_id, name))")
+    # A pack that was on for the whole app stays on in every workspace there was, once.
+    await db.execute("INSERT INTO workspace_packs (workspace_id, name, changed) SELECT w.id, p.name, p.changed"
+                     " FROM tool_packs p CROSS JOIN team_workspaces w WHERE p.enabled ON CONFLICT DO NOTHING")
+    await db.execute("UPDATE tool_packs SET enabled=FALSE WHERE enabled")
 
 
 def load() -> None:
@@ -73,26 +81,21 @@ def load() -> None:
             log.exception("tool pack %s failed to load", name)
 
 
-_enabled: set[str] | None = None
+async def enabled(workspace_id: str) -> set[str]:
+    async with DB.execute("SELECT name FROM workspace_packs WHERE workspace_id=?", (workspace_id,)) as cur:
+        return {r[0] for r in await cur.fetchall()}
 
 
-async def enabled() -> set[str]:
-    global _enabled
-    if _enabled is None:
-        async with DB.execute("SELECT name FROM tool_packs WHERE enabled") as cur:
-            _enabled = {r[0] for r in await cur.fetchall()}
-    return _enabled
-
-
-async def set_enabled(name: str, on: bool) -> None:
-    global _enabled
-    if name not in LOADED:
+async def set_enabled(workspace_id: str, name: str, on: bool) -> None:
+    if name not in LOADED or LOADED[name]["error"]:
         raise ValueError(f"No tool pack named {name!r}.")
-    await DB.execute("INSERT INTO tool_packs (name, enabled, changed) VALUES (?,?,?) ON CONFLICT (name) DO UPDATE SET"
-                     " enabled=EXCLUDED.enabled, changed=EXCLUDED.changed", (name, on, time.time()))
-    _enabled = None
+    if on:
+        await DB.execute("INSERT INTO workspace_packs (workspace_id, name, changed) VALUES (?,?,?) ON CONFLICT DO NOTHING",
+                         (workspace_id, name, time.time()))
+    else:
+        await DB.execute("DELETE FROM workspace_packs WHERE workspace_id=? AND name=?", (workspace_id, name))
 
 
-async def listing() -> list[dict]:
-    on = await enabled()
+async def listing(workspace_id: str) -> list[dict]:
+    on = await enabled(workspace_id)
     return [{"name": n, "enabled": n in on, **info} for n, info in sorted(LOADED.items())]

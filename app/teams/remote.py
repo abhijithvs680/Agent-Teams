@@ -870,7 +870,7 @@ async def rules_text(w: dict) -> str:
     rules = await store.action_rules(w["id"])
     head = f"*{w['title']}* · outside actions\nDefault: {teams_api.RULE_WORDS[rules.get('*', 'ask')]}"
     if not tools:
-        return head + "\nNo tool here acts outside the app yet (connect one on the page → Settings → Connected tools)."
+        return head + "\nNo tool here acts outside the app yet (add one on the page: Overview → Manage tools)."
     lines = [f"{i}. {t['label']}{' (high risk)' if t['risk'] == 'high' else ''}: {teams_api.RULE_WORDS[t['rule']]}"
              + ("" if t["own"] else " (default)") for i, t in enumerate(tools, 1)]
     return head + "\n" + "\n".join(lines) + "\n\nSend *allow 2*, *ask 2* or *block 2*; *allow all* sets the default."

@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { Renderer } from '@openuidev/react-lang';
 import { ThemeProvider } from '@openuidev/react-ui';
 import '@openuidev/react-ui/styles/index.css';
+import katex from 'katex';
+import 'katex/dist/katex.min.css';
 import './zc.generated.css';
 import './genui.css';
 import { library } from './library.mjs';
@@ -20,7 +22,7 @@ const tokens = {
   textAccentPrimary: 'var(--accent-ink)', chatUserResponseBg: 'var(--bubble)', chatUserResponseText: 'var(--ink)',
 };
 const charts = ['#d97757', '#5b8def', '#5cb87f', '#d9a441', '#a77bdb', '#4fb3bf'];
-const palette = Object.fromEntries(['defaultChartPalette', 'barChartPalette', 'lineChartPalette', 'areaChartPalette', 'pieChartPalette', 'horizontalBarChartPalette'].map(k => [k, charts]));
+const palette = Object.fromEntries(['defaultChartPalette', 'barChartPalette', 'lineChartPalette', 'areaChartPalette', 'pieChartPalette', 'horizontalBarChartPalette', 'radarChartPalette', 'radialChartPalette'].map(k => [k, charts]));
 const theme = { ...tokens, ...palette };
 const mode = () => {
   const set = document.documentElement.dataset.theme;
@@ -66,5 +68,15 @@ function mount(element, program, on = {}) {
   root.render(<View program={program} on={on} />);
   return { unmount: () => root.unmount() };
 }
-window.TeamsGenUI = { mount };
-export { mount };
+
+/** Typesets the LaTeX in element's data-tex (display when data-display is set). Bad LaTeX stays as its source. */
+function tex(element) {
+  const source = element.dataset.tex || '';
+  try {
+    katex.render(source, element, { displayMode: element.dataset.display === '1', throwOnError: false, trust: false, strict: 'ignore', maxSize: 50, maxExpand: 500 });
+  } catch {
+    element.textContent = source;
+  }
+}
+window.TeamsGenUI = { mount, tex };
+export { mount, tex };

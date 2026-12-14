@@ -1,8 +1,9 @@
 """MCP servers as tool sources.
 
-The owner adds servers (settings screen): a URL (streamable HTTP or SSE) with optional headers, or, when
-MCP_STDIO_ENABLED is on, a local command. Headers and environment values are stored sealed (vault.py). A
-workspace's owner attaches servers to the workspace; its members then get the servers' tools by their groups:
+Each server belongs to one workspace: its owner adds it there (the workspace's Tools dialog): a URL (streamable
+HTTP or SSE) with optional headers, or, when MCP_STDIO_ENABLED is on and the person is the app's owner, a local
+command. Headers and environment values are stored sealed (vault.py). The workspace's members get the server's
+tools by their groups:
 
 - a tool the server marks read-only (the read-only hint), or the owner marks read, is in "read";
 - every other tool is in "act": each call waits for the user's approval; a tool marked destructive (or by the
@@ -38,8 +39,11 @@ TABLES = [
         high_tools TEXT NOT NULL DEFAULT '[]', disabled_tools TEXT NOT NULL DEFAULT '[]',
         enabled BOOLEAN NOT NULL DEFAULT TRUE, tools TEXT NOT NULL DEFAULT '[]', tools_at DOUBLE PRECISION,
         error TEXT, created_by BIGINT NOT NULL, created DOUBLE PRECISION NOT NULL)""",
+    # Before servers belonged to a workspace, one list was shared and each workspace attached servers from it.
     """CREATE TABLE IF NOT EXISTS workspace_mcp (
         workspace_id TEXT NOT NULL, server_id BIGINT NOT NULL, PRIMARY KEY (workspace_id, server_id))""",
+    "ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS workspace_id TEXT",
+    "CREATE INDEX IF NOT EXISTS mcp_servers_ws ON mcp_servers (workspace_id)",
 ]
 TRANSPORTS = ("http", "sse", "stdio")
 
@@ -49,6 +53,36 @@ async def create_tables(db) -> None:
     DB = db
     for s in TABLES:
         await db.execute(s)
+    await _adopt_shared()
+
+
+async def _adopt_shared() -> None:
+    """Servers from the shared list move into the workspaces that used them: the first keeps the server, each
+    other one gets its own copy (headers included). A shared server no workspace used stays unused, unlisted."""
+    for row in await _rows("SELECT * FROM mcp_servers WHERE workspace_id IS NULL ORDER BY id"):
+        users = [r["workspace_id"] for r in await _rows(
+            "SELECT m.workspace_id FROM workspace_mcp m JOIN team_workspaces w ON w.id=m.workspace_id"
+            " WHERE m.server_id=? ORDER BY m.workspace_id", (row["id"],))]
+        if not users:
+            continue
+        await DB.execute("UPDATE mcp_servers SET workspace_id=? WHERE id=?", (users[0], row["id"]))
+        for ws in users[1:]:
+            slug = await _free_slug(row["slug"])
+            await DB.execute(
+                "INSERT INTO mcp_servers (name, slug, transport, url, headers, command, args, env, read_tools, high_tools,"
+                " disabled_tools, enabled, tools, tools_at, error, created_by, created, workspace_id)"
+                " SELECT name, ?, transport, url, headers, command, args, env, read_tools, high_tools, disabled_tools,"
+                " enabled, tools, tools_at, error, created_by, created, ? FROM mcp_servers WHERE id=?", (slug, ws, row["id"]))
+        await DB.execute("DELETE FROM workspace_mcp WHERE server_id=?", (row["id"],))
+        log.info("MCP server %s moved into %d workspace(s)", row["slug"], len(users))
+
+
+async def _free_slug(base: str) -> str:
+    slug, n = base, 1
+    while await _one("SELECT 1 AS x FROM mcp_servers WHERE slug=?", (slug,)):
+        n += 1
+        slug = f"{base[:21]}{n}"
+    return slug
 
 
 async def _rows(query: str, params=()) -> list[dict]:
@@ -234,8 +268,7 @@ async def for_workspace(workspace_id: str) -> list[registry.Entry]:
     hit = _CACHE.get(workspace_id)
     if hit and time.time() - hit[0] < 30:
         return hit[1]
-    found = await _rows("SELECT s.* FROM workspace_mcp w JOIN mcp_servers s ON s.id=w.server_id WHERE w.workspace_id=?"
-                        " AND s.enabled ORDER BY s.id", (workspace_id,))
+    found = await _rows("SELECT * FROM mcp_servers WHERE workspace_id=? AND enabled ORDER BY id", (workspace_id,))
     out = [e for row in found for e in entries(row)]
     _CACHE[workspace_id] = (time.time(), out)
     return out
@@ -248,27 +281,34 @@ def forget(workspace_id: str | None = None) -> None:
         _CACHE.clear()
 
 
-async def servers() -> list[dict]:
-    return [public(r) for r in await _rows("SELECT * FROM mcp_servers ORDER BY id")]
+async def servers(workspace_id: str) -> list[dict]:
+    return [public(r) for r in await _rows("SELECT * FROM mcp_servers WHERE workspace_id=? ORDER BY id", (workspace_id,))]
 
 
-async def attached(workspace_id: str) -> list[int]:
-    return [r["server_id"] for r in await _rows("SELECT server_id FROM workspace_mcp WHERE workspace_id=?", (workspace_id,))]
+async def owned(workspace_id: str, server_id: int) -> bool:
+    return bool(await _one("SELECT 1 AS x FROM mcp_servers WHERE id=? AND workspace_id=?", (server_id, workspace_id)))
 
 
-async def save(body: dict, uid: int, server_id: int | None = None) -> dict:
-    """Create or change a server from the settings screen. Header and environment values given replace the stored
-    ones; a value of "" removes one; names not given keep their stored values."""
+async def save(body: dict, uid: int, workspace_id: str, server_id: int | None = None, local_ok: bool = False) -> dict:
+    """Create or change one of a workspace's servers. Header and environment values given replace the stored
+    ones; a value of "" removes one; names not given keep their stored values. A local command (stdio) runs inside
+    this app, so only the app's owner (`local_ok`) may add or change one."""
     transport = body.get("transport", "http")
     if transport not in TRANSPORTS:
         raise ValueError("Transport is http, sse or stdio.")
     if transport == "stdio" and not settings.MCP_STDIO_ENABLED:
         raise ValueError("Local MCP commands are turned off on this server (MCP_STDIO_ENABLED).")
+    if transport == "stdio" and not local_ok:
+        raise ValueError("Only the app's owner can add a local command.")
     if transport != "stdio" and not re.match(r"^https?://", body.get("url", "")):
         raise ValueError("Give the server's http(s) address.")
-    current = await _one("SELECT * FROM mcp_servers WHERE id=?", (server_id,)) if server_id else None
+    current = await _one("SELECT * FROM mcp_servers WHERE id=? AND workspace_id=?", (server_id, workspace_id)) if server_id else None
+    if server_id and not current:
+        raise LookupError("Server not found")
     headers = _unsealed(current["headers"]) if current else {}
     env = _unsealed(current["env"]) if current else {}
+    for v in [*(body.get("headers") or {}).values(), *(body.get("env") or {}).values()]:
+        vault.remember(str(v))  # kept out of error messages from now on
     for k, v in (body.get("headers") or {}).items():
         headers.pop(k, None) if v == "" else headers.__setitem__(str(k)[:100], str(v)[:4000])
     for k, v in (body.get("env") or {}).items():
@@ -283,28 +323,15 @@ async def save(body: dict, uid: int, server_id: int | None = None) -> dict:
         await DB.execute("UPDATE mcp_servers SET name=?, transport=?, url=?, headers=?, command=?, args=?, env=?,"
                          " read_tools=?, high_tools=?, disabled_tools=?, enabled=? WHERE id=?", (*values, server_id))
     else:
-        base = slugify(values[0])
-        slug, n = base, 1
-        while await _one("SELECT 1 AS x FROM mcp_servers WHERE slug=?", (slug,)):
-            n += 1
-            slug = f"{base}{n}"
+        slug = await _free_slug(slugify(values[0]))
         row = await _one("INSERT INTO mcp_servers (name, transport, url, headers, command, args, env, read_tools,"
-                         " high_tools, disabled_tools, enabled, slug, created_by, created) VALUES"
-                         " (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id", (*values, slug, uid, time.time()))
+                         " high_tools, disabled_tools, enabled, slug, created_by, created, workspace_id) VALUES"
+                         " (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id", (*values, slug, uid, time.time(), workspace_id))
         server_id = row["id"]
     _CACHE.clear()
     return await refresh(server_id)
 
 
-async def delete(server_id: int) -> None:
-    await DB.execute("DELETE FROM workspace_mcp WHERE server_id=?", (server_id,))
-    await DB.execute("DELETE FROM mcp_servers WHERE id=?", (server_id,))
-    _CACHE.clear()
-
-
-async def attach(workspace_id: str, server_ids: list[int]) -> None:
-    await DB.execute("DELETE FROM workspace_mcp WHERE workspace_id=?", (workspace_id,))
-    for sid in dict.fromkeys(server_ids):
-        await DB.execute("INSERT INTO workspace_mcp (workspace_id, server_id) SELECT ?, id FROM mcp_servers WHERE id=?"
-                         " ON CONFLICT DO NOTHING", (workspace_id, int(sid)))
+async def delete(workspace_id: str, server_id: int) -> None:
+    await DB.execute("DELETE FROM mcp_servers WHERE id=? AND workspace_id=?", (server_id, workspace_id))
     forget(workspace_id)

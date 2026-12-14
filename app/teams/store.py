@@ -199,7 +199,7 @@ SELECT row_to_json(w) AS ws,
     SELECT s.id, s.slug, s.name, s.description, s.fields, s.key_field,
       (SELECT COUNT(*) FROM record_rows x WHERE x.set_id=s.id AND x.deleted_at IS NULL) AS rows
     FROM record_sets s WHERE s.workspace_id=w.id AND s.archived_at IS NULL) s) AS records,
- (SELECT COALESCE(json_agg(server_id), '[]') FROM workspace_mcp WHERE workspace_id=w.id) AS mcp
+ (SELECT COUNT(*) FROM mcp_servers WHERE workspace_id=w.id AND enabled) + (SELECT COUNT(*) FROM api_packs WHERE workspace_id=w.id AND enabled) AS connected
 FROM team_workspaces w WHERE w.id=? AND w.uid=? AND w.deleted_at IS NULL
 """
 

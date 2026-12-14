@@ -22,7 +22,7 @@ from langchain_core.tools import tool  # noqa: E402
 from app import main  # noqa: E402
 from app.engine import graph as engine, models  # noqa: E402
 from app.teams import remote, store  # noqa: E402
-from app.tools import registry  # noqa: E402
+from app.tools import api_packs, packs, registry  # noqa: E402
 
 PINGS: list[str] = []
 
@@ -221,7 +221,45 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(m.post("/api/auth/login", json={"email": "member@example.test", "password": "member password 1"}).status_code, 200)
             self.assertEqual(m.get(f"/api/teams/workspaces/{ws_id}").status_code, 404)
             self.assertEqual(m.get(f"/api/workspaces/{ws_id}/records/findings/rows").status_code, 404)
-            self.assertEqual(m.post("/api/settings/servers", json={"name": "x", "url": "https://example.com/mcp"}).status_code, 403)
+            self.assertEqual(m.post(f"/api/teams/workspaces/{ws_id}/apis", json={}).status_code, 404)
+            self.assertEqual(m.post(f"/api/teams/workspaces/{ws_id}/servers", json={"name": "x", "url": "https://example.com/mcp"}).status_code, 404)
+            self.assertEqual(m.put(f"/api/teams/workspaces/{ws_id}/packs/example_pack", json={"enabled": True}).status_code, 404)
+
+            # a workspace's own tools: an API pack, a tool pack turned on here only
+            api = {"name": "Shop API", "base_url": "https://shop.example.test/v1", "headers": {"Authorization": "Bearer test-token-123"},
+                   "endpoints": [{"name": "get_order", "method": "GET", "path": "/orders/{order_id}", "description": "Read one order"},
+                                 {"name": "refund", "method": "POST", "path": "/refunds", "kind": "high",
+                                  "params": [{"name": "amount", "type": "number", "required": True}]}]}
+            r = c.post(f"/api/teams/workspaces/{ws_id}/apis", json=api)
+            self.assertEqual(r.status_code, 201, r.text)
+            pack = r.json()
+            self.assertEqual(pack["header_names"], ["Authorization"])
+            self.assertNotIn("test-token-123", r.text)
+            self.assertEqual(c.post(f"/api/teams/workspaces/{ws_id}/apis", json={**api, "endpoints": [{"name": "x", "path": "nope"}]}).status_code, 400)
+            got = c.get(f"/api/teams/workspaces/{ws_id}/tools").json()
+            self.assertNotIn("test-token-123", json.dumps(got))
+            self.assertEqual([a["name"] for a in got["apis"]], ["Shop API"])
+            get_name, refund_name = (api_packs.tool_name(pack["slug"], n) for n in ("get_order", "refund"))
+            self.assertIn(get_name, names())
+            self.assertIn(refund_name, names())
+            acts = {a["name"]: a for a in got["acts"]}
+            self.assertEqual(acts[refund_name]["risk"], "high")
+            self.assertNotIn(get_name, acts)  # a GET reads: no rule, runs freely
+            self.assertNotIn(get_name, {t.name for t, _ in c.portal.call(main.resolve_tools, {"configurable": {"team": {**team, "groups": ["report"]}}})})
+            other_ws = c.get("/api/teams/workspaces").json()[0]["id"]
+            other_ws = other_ws if other_ws != ws_id else c.get("/api/teams/workspaces").json()[1]["id"]
+            other = {"groups": ["read", "act"], "lead": False, "ws": other_ws}
+            self.assertNotIn(get_name, {t.name for t, _ in c.portal.call(main.resolve_tools, {"configurable": {"team": other}})})
+            self.assertEqual(c.patch(f"/api/teams/workspaces/{ws_id}/apis/{pack['id']}", json={"enabled": False}).status_code, 200)
+            self.assertNotIn(get_name, names())
+            out = c.portal.call(api_packs.call, pack["id"], {"params": [], "path": "/x", "method": "GET"}, {})
+            self.assertIn("turned off", out)
+            self.assertEqual(c.delete(f"/api/teams/workspaces/{ws_id}/apis/{pack['id']}").status_code, 200)
+            self.assertEqual(c.get(f"/api/teams/workspaces/{ws_id}/tools").json()["apis"], [])
+            if "example_pack" in packs.LOADED and not packs.LOADED["example_pack"]["error"]:
+                self.assertEqual(c.put(f"/api/teams/workspaces/{ws_id}/packs/example_pack", json={"enabled": True}).status_code, 200)
+                self.assertTrue(c.portal.call(packs.enabled, ws_id) == {"example_pack"})
+                self.assertEqual(c.portal.call(packs.enabled, other_ws), set())
 
 
 if __name__ == "__main__":

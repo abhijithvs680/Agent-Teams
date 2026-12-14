@@ -43,7 +43,8 @@
   body { background: var(--bg); color: var(--ink); font: 14px/1.6 ui-sans-serif, -apple-system, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; overflow: hidden; }
   button, input, textarea { font: inherit; color: inherit; }
   button { cursor: pointer; }
-  svg { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  /* The page's line icons. Not views (charts and diagrams size and paint their own) or typeset math. */
+  :where(svg):not(.zg *, .katex *) { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   a { color: var(--accent); }
   a.app-link { display: inline-block; padding: 3px 9px; border: 1px solid var(--accent); border-radius: 7px; background: var(--accent-soft); color: var(--accent); font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
   a.app-link:hover { background: var(--hover); text-decoration: underline; }
@@ -96,16 +97,47 @@
   .prose ul:not(.zg *), .prose ol:not(.zg *) { margin: 4px 0 10px; padding-left: 22px; } .prose li:not(.zg *) { margin: 2px 0; }
   .prose hr:not(.zg *) { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
   .prose code:not(.zg *) { background: var(--code); border: 1px solid var(--line); padding: 1px 5px; border-radius: 5px; font: 12.5px/1.5 ui-monospace, "SF Mono", Consolas, monospace; }
-  .prose table:not(.zg *) { border-collapse: collapse; margin: 8px 0 12px; font-size: 13px; display: block; overflow-x: auto; }
+  /* tables, code and formulas fit the message's width: no sideways scrolling */
+  .prose table:not(.zg *) { border-collapse: collapse; margin: 8px 0 12px; font-size: 13px; width: 100%; }
   .prose th:not(.zg *), .prose td:not(.zg *) { border: 1px solid var(--line); padding: 6px 10px; text-align: left; }
   .prose th:not(.zg *) { background: var(--code); font-weight: 600; }
+  /* a column keeps room for a few words; a long cell wraps at a readable width instead of squeezing the others */
+  .prose th:not(.zg *), .prose td:not(.zg *) { min-width: 56px; vertical-align: top; overflow-wrap: break-word; }
+  .prose td a:not(.zg *), .prose td code:not(.zg *) { overflow-wrap: anywhere; word-break: break-all; }
+  .prose blockquote:not(.zg *) { margin: 8px 0 12px; padding: 2px 0 2px 14px; border-left: 3px solid var(--line-2); color: var(--ink-2, var(--muted)); }
+  .prose blockquote p:not(.zg *) { margin: 4px 0; }
+  .prose li.task:not(.zg *) { list-style: none; margin-left: -20px; } .prose li.task input { margin: 0 6px 0 0; vertical-align: -2px; }
+  .prose s:not(.zg *) { color: var(--muted); }
+  .math-block { display: block; margin: 10px 0; overflow-x: auto; overflow-y: hidden; padding: 4px 0; text-align: center; }
+  .math:not(.katex-display *) { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: .95em; }
+  .math:has(.katex) { font-family: inherit; font-size: inherit; }
+  /* A long conversation: messages off screen are not laid out or painted, so a streaming reply does not make the
+     browser lay out hundreds of messages on every update (that stalled scrolling). Each keeps its last drawn size. */
+  #feed > *, #tConv > * { content-visibility: auto; contain-intrinsic-size: auto 160px; }
+  /* outline: tick marks at the left edge; the list opens on pointing or focus */
+  .ol-host { position: relative; }
+  .ol { position: absolute; left: 0; top: 50%; transform: translateY(-50%); z-index: 30; padding: 10px 6px; }
+  .ol[hidden] { display: none; }
+  .ol-ticks { display: flex; flex-direction: column; gap: var(--ol-gap, 6px); padding: 0; border: 0; background: none; cursor: pointer; }
+  .ol-tick { display: block; height: 2px; width: 14px; border-radius: 1px; background: var(--muted); opacity: .45; }
+  .ol-tick.l1 { width: 9px; } .ol-tick.l2 { width: 6px; }
+  .ol-tick.on { background: var(--ink); opacity: 1; }
+  .ol-panel { display: none; position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 250px; max-height: min(70vh, 520px); overflow-y: auto;
+    padding: 6px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--panel); box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+  .ol:hover .ol-panel, .ol:focus-within .ol-panel { display: block; }
+  .ol:hover .ol-ticks, .ol:focus-within .ol-ticks { visibility: hidden; }
+  .ol-item { display: block; width: 100%; padding: 5px 10px; border: 0; border-left: 2px solid transparent; border-radius: 0; background: none; color: var(--muted);
+    font: inherit; font-size: 13px; line-height: 1.35; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  .ol-item.l1 { padding-left: 22px; } .ol-item.l2 { padding-left: 34px; }
+  .ol-item:hover, .ol-item:focus-visible { color: var(--ink); background: var(--hover); outline: none; }
+  .ol-item.on { color: var(--ink); font-weight: 500; border-left-color: var(--ink); }
   .code { position: relative; margin: 8px 0 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--code); overflow: hidden; }
   .code .bar { display: flex; justify-content: space-between; align-items: center; padding: 4px 6px 4px 12px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
   .genui-slot, .genui-view { display: block; max-width: 100%; }
   .genui-wait { display: flex; align-items: center; gap: 8px; margin: 8px 0 12px; padding: 14px 16px; border: 1px dashed var(--line-2); border-radius: 12px; color: var(--muted); font-size: 13px; }
   .genui-wait .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: genuiPulse 1.1s ease-in-out infinite; }
   @keyframes genuiPulse { 50% { opacity: .25; } }
-  .code pre { margin: 0; padding: 10px 12px; overflow-x: auto; font: 12.5px/1.55 ui-monospace, "SF Mono", Consolas, monospace; }
+  .code pre { margin: 0; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.55 ui-monospace, "SF Mono", Consolas, monospace; }
   .caret::after, .caret > :last-child::after { content: ""; display: inline-block; width: 7px; height: 15px; margin-left: 2px; vertical-align: -2px; background: var(--accent); animation: blink 1s steps(2) infinite; }
   .caret:not(:empty)::after { display: none; }  /* the cursor sits at the end of the last paragraph, not on a line of its own */
   .caret > :is(ul, ol, table, pre, div):last-child::after { display: none; }
@@ -235,7 +267,7 @@
   .data-list > li { margin: 5px 0; }
   .data-table-wrap { overflow: auto; max-height: 420px; border: 1px solid var(--line); border-radius: 8px; }
   .data-table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
-  .data-table th, .data-table td { padding: 8px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); min-width: 100px; max-width: 320px; overflow-wrap: anywhere; }
+  .data-table th, .data-table td { padding: 8px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); min-width: 100px; max-width: 320px; overflow-wrap: break-word; }
   .data-table th { position: sticky; top: 0; background: var(--side); font-weight: 600; }
   .data-checks { list-style: none; padding: 0; margin: 0; }
   .data-checks li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; padding: 7px 0; border-bottom: 1px solid var(--line); }
@@ -589,6 +621,103 @@ async function api(path, opts = {}) {
    md() leaves a slot for it; the view is drawn by static/genui/genui.js (React and OpenUI, built in the image and
    loaded only when a view first appears). A view is kept by its program, so a message that is redrawn while it
    streams, or a page of history that is painted again, moves the same view in instead of drawing it again. */
+/* ---------- outline: where you are in a long session ----------
+   A rail of tick marks at the left edge of a scrolling area, one per thing worth jumping to: each message you
+   sent, and each heading in a reply or an artifact. Pointing at it (or focusing it) opens the list; a click
+   goes there. The tick for the part on screen is lit. Shown when there are at least two places to go and
+   there is room beside the text for it. */
+const Outline = (() => {
+  const PICK = '.msg-user, .prose h3:not(.zg *), .prose h4:not(.zg *)';
+  const firstLine = (node) => {
+    // A message's own words, not its attachment chips or "Sending…".
+    const own = [...node.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join(' ').trim();
+    return (own || node.textContent || '').replace(/\s+/g, ' ').trim();
+  };
+  function attach(scroll, content) {
+    const host = scroll.parentElement;
+    host.classList.add('ol-host');
+    const rail = document.createElement('nav');
+    rail.className = 'ol'; rail.hidden = true; rail.setAttribute('aria-label', 'Outline of this page');
+    rail.innerHTML = '<button type="button" class="ol-ticks" aria-label="Outline: show the list of places on this page"></button><div class="ol-panel" role="list"></div>';
+    host.append(rail);
+    const ticks = rail.firstElementChild, panel = rail.lastElementChild;
+    let items = [], active = -1, queued = false;
+
+    function collect() {
+      // No layout reads here: the list is rebuilt on a busy page, and measuring every node would stall it.
+      const found = [...content.querySelectorAll(PICK)].filter(n => !n.closest('[hidden], .dup'));
+      const hasUser = found.some(n => n.classList.contains('msg-user'));
+      return found.map(node => {
+        const level = node.classList.contains('msg-user') ? 0 : (hasUser ? 1 : 0) + (node.tagName === 'H4' ? 1 : 0);
+        return { node, level, label: firstLine(node).slice(0, 90) };
+      }).filter(x => x.label);
+    }
+    function build() {
+      queued = false;
+      const next = collect();
+      const same = next.length === items.length && next.every((x, i) => x.node === items[i].node && x.label === items[i].label);
+      // Room beside the text: the column's margin (it is centred) plus its own left padding.
+      const col = content.getBoundingClientRect(), box = scroll.getBoundingClientRect();
+      const room = col.left + parseFloat(getComputedStyle(content).paddingLeft || 0) - box.left;
+      rail.hidden = next.length < 2 || room < 22;
+      if (same) return mark();
+      items = next; active = -1;
+      ticks.innerHTML = items.map((x, i) => `<span class="ol-tick l${Math.min(x.level, 2)}" data-i="${i}"></span>`).join('');
+      panel.innerHTML = items.map((x, i) => `<button type="button" role="listitem" class="ol-item l${Math.min(x.level, 2)}" data-i="${i}" title="${esc(x.label)}">${esc(x.label)}</button>`).join('');
+      // Many places: the ticks close up so the rail stays within the window.
+      ticks.style.setProperty('--ol-gap', Math.max(2, Math.min(7, Math.floor((scroll.clientHeight * 0.6) / Math.max(items.length, 1)) - 2)) + 'px');
+      mark();
+    }
+    function mark() {
+      if (!items.length) return;
+      const top = scroll.getBoundingClientRect().top + 72;
+      let lo = 0, hi = items.length - 1, at = 0;  // the places are in page order: a binary search reads a few, not all
+      while (lo <= hi) { const mid = (lo + hi) >> 1; if (items[mid].node.getBoundingClientRect().top <= top) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+      if (scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 4) at = items.length - 1;  // the end is in view
+      if (at === active) return;
+      active = at;
+      for (const n of rail.querySelectorAll('.on')) n.classList.remove('on');
+      ticks.children[at]?.classList.add('on');
+      const item = panel.children[at]; item?.classList.add('on');
+      if (item && rail.matches(':hover, :focus-within')) item.scrollIntoView({ block: 'nearest' });
+    }
+    // Rebuilt once the page has been quiet for a moment (a streaming reply changes it many times a second), and at
+    // least every few seconds while it is busy; never while the reader is scrolling. Timers, not frames: they also
+    // run in a page drawn in the background.
+    let quiet = 0, first = 0, lastScroll = 0;
+    const run = () => {
+      if (Date.now() - lastScroll < 300) { quiet = setTimeout(run, 300); return; }
+      clearTimeout(quiet); quiet = 0; first = 0; queued = false; build();
+    };
+    const soon = () => {
+      queued = true; first = first || Date.now();
+      clearTimeout(quiet);
+      quiet = setTimeout(run, Date.now() - first > 3000 ? 0 : 600);
+    };
+    new MutationObserver(soon).observe(content, { childList: true, subtree: true });
+    new ResizeObserver(soon).observe(scroll);
+    let marking = 0;
+    scroll.addEventListener('scroll', () => { lastScroll = Date.now(); if (rail.hidden) return; if (!marking) marking = setTimeout(() => { marking = 0; mark(); }, 50); }, { passive: true });
+    rail.addEventListener('mouseenter', () => panel.children[active]?.scrollIntoView({ block: 'nearest' }));
+    panel.addEventListener('click', (e) => {
+      const b = e.target.closest('.ol-item'); if (!b) return;
+      const x = items[+b.dataset.i]; if (!x?.node.isConnected) return;
+      // Messages off screen are not laid out (content-visibility) and get their real height only when drawn, so
+      // the jump is corrected until the place stays put. Screen positions are scaled when the page shell is
+      // zoomed; scroll offsets are not: convert between them.
+      const zoom = scroll.getBoundingClientRect().height / (scroll.offsetHeight || 1) || 1;
+      const off = () => (x.node.getBoundingClientRect().top - scroll.getBoundingClientRect().top) / zoom - 16;
+      let tries = 0;
+      const step = () => { const d = off(); if (Math.abs(d) > 2 && tries++ < 8) { scroll.scrollTop += d; setTimeout(step, 40); } };
+      step();
+      b.blur();
+    });
+    soon();
+    return { refresh: soon };
+  }
+  return { attach };
+})();
+
 const GenUI = (() => {
   const src = new Map(), views = new Map(), heights = new Map(), LIMIT = 80;
   // A view is drawn a moment after its message: the slot keeps the height the view had last time, and a list that
@@ -603,6 +732,16 @@ const GenUI = (() => {
     }
   });
   let load = null;
+  // The views bundle (also the math typesetter), loaded once, the first time a view or a formula is shown.
+  function ready() {
+    if (!load) {
+      const v = window.GENUI_VERSION || '1';
+      // Styles first: a view measures its boxes (diagram arrows) when it is drawn.
+      const css = new Promise((done) => document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/static/genui/genui.css?v=' + v, onload: done, onerror: done })));
+      load = Promise.all([css, import('/static/genui/genui.js?v=' + v)]).catch((err) => { load = null; throw err; });
+    }
+    return load;
+  }
   const hash = (s) => { let h = 5381; for (let i = 0; i < s.length; i++) h = (h * 33 + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36) + s.length.toString(36); };
   const codeHtml = (body) => `<div class="code"><div class="bar"><span>openui-lang</span><button class="icon-btn" data-copy title="Copy">${icon('copy')}</button></div><pre>${esc(body)}</pre></div>`;
   function slot(body, streaming) {
@@ -630,13 +769,7 @@ const GenUI = (() => {
       view = { el: document.createElement('div'), body };
       view.el.className = 'genui-view'; view.el.dataset.zgid = id; grown.observe(view.el); view.el.innerHTML = '<div class="genui-wait"><span class="dot"></span>Drawing a view…</div>';
       list.push(view); views.set(id, list);
-      if (!load) {
-        const v = window.GENUI_VERSION || '1';
-        // Styles first: a view measures its boxes (diagram arrows) when it is drawn.
-        const css = new Promise((done) => document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/static/genui/genui.css?v=' + v, onload: done, onerror: done })));
-        load = Promise.all([css, import('/static/genui/genui.js?v=' + v)]).catch((err) => { load = null; throw err; });
-      }
-      load.then(() => { if (view.failed) return; view.el.innerHTML = ''; view.handle = window.TeamsGenUI.mount(view.el, body, { ask: (text) => ask(text, view.el), fail: () => fail(view) }); requestAnimationFrame(() => { if (view.el.parentElement) view.el.parentElement.style.minHeight = ''; }); })
+      ready().then(() => { if (view.failed) return; view.el.innerHTML = ''; view.handle = window.TeamsGenUI.mount(view.el, body, { ask: (text) => ask(text, view.el), fail: () => fail(view) }); requestAnimationFrame(() => { if (view.el.parentElement) view.el.parentElement.style.minHeight = ''; }); })
         .catch(() => fail(view));
     } else views.delete(id), views.set(id, list);  // most recently used last
     slotEl.append(view.el);
@@ -649,10 +782,15 @@ const GenUI = (() => {
       if (!l.length) views.delete(key);
     }
   }
-  new MutationObserver(() => { for (const s of document.querySelectorAll('.genui-slot:not([data-filled])')) fill(s); })
+  const typeset = (el) => { el.dataset.filled = '1'; ready().then(() => window.TeamsGenUI.tex?.(el)).catch(() => {}); };
+  new MutationObserver(() => {
+    for (const s of document.querySelectorAll('.genui-slot:not([data-filled])')) fill(s);
+    for (const m of document.querySelectorAll('.math[data-tex]:not([data-filled])')) typeset(m);
+  })
     .observe(document.documentElement, { childList: true, subtree: true });
   return { is: (lang) => /^openui(-lang)?$/i.test(lang || ''), slot };
 })();
+Outline.attach(scroller, feed);  // a member's session; workspaces attach theirs in teams.js
 
 /* ---------- markdown ---------- */
 function inline(s) {
@@ -665,6 +803,7 @@ function inline(s) {
       const url = text.replace(/[.,!;:?)]+$/, '');
       return before + hold(Presentation.linkHtml(plain(url)) || url) + text.slice(url.length);
     })
+    .replace(/~~([^~]+)~~/g, '<s>$1</s>')
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<i>$2</i>')
     .replace(/\u0001(\d+)\u0001/g, (_, index) => links[index]);
@@ -679,11 +818,26 @@ function md(src) {
     code.push(value !== null && typeof value === 'object' ? Presentation.resultHtml(value) : `<div class="code"><div class="bar"><span>${esc(lang || 'text')}</span><button class="icon-btn" data-copy title="Copy">${icon('copy')}</button></div><pre>${esc(body.replace(/\n$/, ''))}</pre></div>`);
     return `\u0000${code.length - 1}\u0000`;
   });
+  // Math (LaTeX), typeset by the views bundle once it loads; until then, and if it cannot, its source shows.
+  // $$...$$ and \[...\] on their own are display formulas; $...$ and \(...\) inline. A $ amount ("$5 to $10")
+  // is not math: an inline formula starts and ends with a non-space and is not followed by a digit or letter.
+  const math = (src, display) => { code.push(`<${display ? 'div' : 'span'} class="math${display ? ' math-block' : ''}" data-tex="${esc(src.trim())}"${display ? ' data-display="1"' : ''}>${esc(src.trim())}</${display ? 'div' : 'span'}>`); return `\u0000${code.length - 1}\u0000`; };
+  // Not inside `inline code`: those parts are kept as they are.
+  s = s.split(/(`[^`\n]+`)/).map((part, i) => i % 2 ? part : part
+    .replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_, a, b) => `\n${math(a ?? b, true)}\n`)
+    .replace(/\\\((.+?)\\\)/g, (_, a) => math(a, false))
+    .replace(/(^|[^\\$\w])\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\w$])/g, (all, before, a) => /^[\d.,\s]+$/.test(a) ? all : before + math(a, false))).join('');
   s = esc(s);
   const out = []; const lines = s.split('\n'); let list = null;
   const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    if (/^\s*&gt;/.test(line)) {  // a quote: consecutive "> " lines, drawn as their own markdown
+      close();
+      const quoted = [];
+      while (i < lines.length && /^\s*&gt;/.test(lines[i])) quoted.push(lines[i++].replace(/^\s*&gt; ?/, ''));
+      i--; out.push(`<blockquote>${quoted.map(q => q.trim() ? `<p>${inline(q)}</p>` : '').join('')}</blockquote>`); continue;
+    }
     if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || '')) {
       close();
       const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map(c => inline(c.trim()));
@@ -697,10 +851,12 @@ function md(src) {
       const tag = li[1] ? 'ol' : 'ul';
       if (list !== tag) { close(); out.push(tag === 'ol' ? `<ol start="${li[1]}">` : '<ul>'); list = tag; }
       const depth = Math.min(3, Math.floor(line.match(/^\s*/)[0].length / 2));
-      out.push(`<li${depth ? ` style="margin-left:${depth * 18}px"` : ''}>${inline(li[2])}</li>`); continue;
+      const task = li[2].match(/^\[([ xX])\]\s+(.*)$/);  // - [ ] and - [x]: a task, ticked or not (shown, not saved)
+      const body = task ? `<input type="checkbox" disabled${task[1] === ' ' ? '' : ' checked'}> ${inline(task[2])}` : inline(li[2]);
+      out.push(`<li${task ? ' class="task"' : ''}${depth ? ` style="margin-left:${depth * 18}px"` : ''}>${body}</li>`); continue;
     }
     close();
-    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
     if (h) { out.push(`<h${h[1].length < 3 ? 3 : 4}>${inline(h[2])}</h${h[1].length < 3 ? 3 : 4}>`); continue; }
     if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { out.push('<hr>'); continue; }
     if (/^\u0000\d+\u0000$/.test(line.trim())) { out.push(line.trim()); continue; }

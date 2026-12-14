@@ -1,7 +1,8 @@
 # Tool packs
 
 Each `.py` file here (or folder with `__init__.py`) adds tools to Agent Teams. It is loaded at start and stays
-off until the owner turns it on in Settings → Tool packs.
+off until a workspace's owner turns it on there (Overview → Manage tools). Tools that only call a web API
+need no pack: add them as an API in the same dialog.
 
 A pack defines `TOOLS`, a list of LangChain tools. Each tool's `metadata` sets its group:
 
