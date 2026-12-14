@@ -1,7 +1,7 @@
 /* Views sit in the chat column on the page's own colours. Names the shared display blocks expect, from the page's tokens. */
 .zg { --info: #5b8def; --soft: var(--bubble); --hover: rgba(127,127,127,.08); --chat-font: inherit; --chat-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --chat-rule: var(--line); --chat-fill: var(--bubble); --chat-outline: var(--line-2); --chat-width: 100%;
-  display: block; margin: 10px 0; color: var(--ink); font-size: 14px; line-height: 1.55; max-width: 100%; min-width: 0; overflow-x: clip; }
+  display: block; margin: 10px 0; color: var(--ink); font-size: 14px; line-height: 1.55; max-width: 100%; overflow-x: auto; }
 .zg > div > .openui-card, .zg .openui-card { box-shadow: none; }
 /* Diagram */
 .zg-diagram, .zg-tree { margin: 0; }
@@ -22,17 +22,14 @@
 .zg-diagram-lines text { font-size: 11px; fill: var(--muted); paint-order: stroke; stroke: var(--panel); stroke-width: 4px; }
 /* Tree */
 .zg-tree ul { list-style: none; margin: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--code, var(--side)); overflow-wrap: anywhere; }
-.zg-tree li { display: flex; align-items: baseline; gap: 0; white-space: pre; font-size: 13.5px; line-height: 1.75; }
-.zg-tree .br { font-family: var(--chat-mono); color: var(--muted); }
+.zg-tree li { display: flex; align-items: baseline; gap: 0; font-size: 13.5px; line-height: 1.75; }
+.zg-tree .br { font-family: var(--chat-mono); color: var(--muted); white-space: pre; flex: none; }
+.zg-tree .lb { min-width: 0; overflow-wrap: anywhere; }  /* a long label wraps beside its branch: a tree fits the width */
 .zg-tree li.zg-top .lb { font-weight: 600; }
-.zg-tree .nt { margin-left: 10px; color: var(--muted); font-size: 12.5px; white-space: normal; }
+.zg-tree .nt { margin-left: 10px; color: var(--muted); font-size: 12.5px; white-space: normal; flex: none; max-width: 40%; }  /* short notes stay whole; a long one wraps */
 /* Tables in views: a long cell wraps (as in ChatGPT answers) instead of running far off the side, and no column is
    squeezed below a few words; short values stay on one line. */
-/* Everything fits the message's width: no sideways scrolling. A table's columns share the width by their content,
-   each keeps its words whole; links and code break anywhere. */
-.zg .openui-table-container { overflow: visible; }
-.zg table { width: 100%; }
-.zg .openui-table-cell, .zg .openui-table-head { white-space: normal; min-width: 56px; vertical-align: top; overflow-wrap: break-word; }
-.zg .openui-table-cell a, .zg .openui-table-cell code { overflow-wrap: anywhere; word-break: break-all; }
+.zg .openui-table-cell { white-space: normal; min-width: 96px; vertical-align: top; overflow-wrap: break-word; }
+.zg .openui-table-head { white-space: nowrap; }
+/* Diagrams, trees and charts fit the message's width (a diagram turns top to bottom); tables and code scroll. */
 .zg-diagram.down .zg-node { flex: 1 1 0; min-width: 96px; max-width: 260px; }  /* one row narrows before it wraps: arrows from a wrapped row would cross the row below */
-.zg pre, .zg code { white-space: pre-wrap; overflow-wrap: anywhere; }
