@@ -1,7 +1,7 @@
 /* Views sit in the chat column on the page's own colours. Names the shared display blocks expect, from the page's tokens. */
 .zg { --info: #5b8def; --soft: var(--bubble); --hover: rgba(127,127,127,.08); --chat-font: inherit; --chat-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --chat-rule: var(--line); --chat-fill: var(--bubble); --chat-outline: var(--line-2); --chat-width: 100%;
-  display: block; margin: 10px 0; color: var(--ink); font-size: 14px; line-height: 1.55; max-width: 100%; overflow-x: auto; }
+  display: block; margin: 10px 0; color: var(--ink); font-size: 14px; line-height: 1.55; max-width: 100%; min-width: 0; overflow-x: clip; overflow-clip-margin: 2px; }
 .zg > div > .openui-card, .zg .openui-card { box-shadow: none; }
 /* Diagram */
 .zg-diagram, .zg-tree { margin: 0; }
@@ -32,4 +32,10 @@
 .zg .openui-table-cell { white-space: normal; min-width: 96px; vertical-align: top; overflow-wrap: break-word; }
 .zg .openui-table-head { white-space: nowrap; }
 /* Diagrams, trees and charts fit the message's width (a diagram turns top to bottom); tables and code scroll. */
+/* A view never scrolls sideways as a whole (a list, a section, a card fits the width and wraps); only a table or a
+   code block that is wider than the message scrolls, inside its own frame. */
+:where(.zg *) { min-width: 0; }  /* weakest rule: a diagram node or a table column keeps its own minimum */
+:where(.zg :is(p, li, dd, dt, summary, h1, h2, h3, h4, h5, h6, blockquote, span, strong, a):not(table *, pre *)) { overflow-wrap: anywhere; }
+.zg :is(.openui-table-container, .md-table, .table-scroll) { max-width: 100%; overflow-x: auto; }
+.zg pre { max-width: 100%; overflow-x: auto; }
 .zg-diagram.down .zg-node { flex: 1 1 0; min-width: 96px; max-width: 260px; }  /* one row narrows before it wraps: arrows from a wrapped row would cross the row below */
