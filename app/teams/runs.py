@@ -7,6 +7,9 @@
   stopped) goes back to the queue, and its session continues from its last saved step: team runs save after
   every step (durability="async") so nothing done before the stop is repeated.
 - A run that fails is retried up to MAX_ATTEMPTS times, then reported to the Leader.
+- A workspace in setup runs nothing; while the Leader drafts its proposal ("proposing") only the Leader runs.
+  Members' runs queued before the team is started (first-run tasks) wait until it is ("live").
+- Ongoing jobs (triggers.py) queue "job" runs; events that arrive while a job's run waits are added to it.
 - Runs act for the workspace's owner and go on with no page open: nothing outside this app's own sign-in is
   needed. A workspace that is stopped (paused) starts nothing new.
 - The worker costs little while idle: it claims only after something was queued or finished, and checks for
@@ -41,6 +44,7 @@ MAX_HOPS = 3  # member-to-member messages in a row before the chain must go thro
 
 HOOKS: dict = {}  # set by main.py: start, graph, pending, close_dangling, running, cfg, profiles, default_profile
 REPLIED: set[int] = set()  # runs whose Leader already wrote to the user with team_reply
+JOB_REPORTED: set[int] = set()  # job runs whose member already reported with job_report
 PROMPTS: dict[int, str] = {}  # run id -> its system section, built once when the run starts
 LOCAL: dict[int, asyncio.Task] = {}  # runs this process executes
 REMOTE: dict = {}  # set by remote.py: event(ws, type, data), notice(ws, kind, text)
@@ -58,10 +62,10 @@ def publish_ws(ws: dict, type_: str, **data) -> None:
         REMOTE["event"](ws, type_, data)
 
 
-async def remote_notice(ws: dict, kind: str, text: str) -> None:
-    """A notice for the owner's WhatsApp (blocked, done, failed) when Remote control is on."""
+async def remote_notice(ws: dict, kind: str, text: str, who: str = "") -> None:
+    """A notice for the owner's WhatsApp (blocked, done, failed; replies from `who`) when Remote control is on."""
     if "notice" in REMOTE:
-        await REMOTE["notice"](ws, kind, text)
+        await REMOTE["notice"](ws, kind, text, who)
 
 
 # ------------------------------------------------------------------------------------------- queueing
@@ -105,7 +109,37 @@ async def enqueue(ws: dict, m: dict, kind: str, text: str = "", task_id: int | N
 
 def _public(row: dict) -> dict:
     return {k: row.get(k) for k in ("id", "member_id", "task_id", "kind", "status", "attempt", "tokens", "steps",
-                                    "error", "created", "started", "ended", "thread_id", "turn_id")}
+                                    "error", "created", "started", "ended", "thread_id", "turn_id", "job_id")}
+
+
+async def enqueue_job(ws: dict, job: dict, text: str, event_id: int | None = None,
+                      capped: bool = True) -> tuple[str, dict | None]:
+    """Queue a run of an ongoing job for the member who holds it. Added to the job's run that already waits in
+    the queue when there is one ("merged"); else a new run if the job's runs today are under its cap ("queued"),
+    or nothing ("skipped"). `capped=False` (a run the user asked for, the first run) does not check the cap."""
+    m = await store.member(job["member_id"])
+    if m["removed_at"]:
+        return "no member", None
+    merged = await store.one(
+        "UPDATE team_runs SET input = left(input || ?, 60000) WHERE id=(SELECT id FROM team_runs WHERE job_id=? AND"
+        " status='queued' ORDER BY id LIMIT 1) RETURNING id", ("\n\n" + text, job["id"]))
+    if merged:
+        _dirty.set()
+        return "merged", merged
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    counted = await store.one(
+        "UPDATE team_jobs SET runs_today=CASE WHEN runs_day=? THEN runs_today+1 ELSE 1 END, runs_day=? WHERE id=?"
+        " AND (? OR runs_day<>? OR runs_today < max_runs_per_day) RETURNING runs_today",
+        (day, day, job["id"], not capped, day))
+    if not counted:
+        return "skipped", None
+    row = await store.one(
+        "INSERT INTO team_runs (workspace_id, member_id, kind, input, status, thread_id, hops, created, job_id, event_id)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING *",
+        (ws["id"], m["id"], "job", text[:20000], "queued", m["thread_id"], 0, store.now(), job["id"], event_id))
+    publish_ws(ws, "run", run=_public(row), member=m["name"])
+    _dirty.set()
+    return "queued", row
 
 
 async def notify_lead(ws: dict, text: str) -> None:
@@ -121,6 +155,7 @@ WHERE id = (
   JOIN team_workspaces w ON w.id=r.workspace_id
   JOIN team_members m ON m.id=r.member_id
   WHERE r.status='queued' AND NOT w.paused AND w.deleted_at IS NULL
+    AND (w.phase='live' OR (w.phase='proposing' AND m.is_lead))
     AND (SELECT COUNT(*) FROM team_runs x WHERE x.workspace_id=r.workspace_id AND x.status='running') < w.max_runs
     AND NOT EXISTS (SELECT 1 FROM team_runs y WHERE y.member_id=r.member_id AND y.status IN ('running', 'waiting'))
     AND (m.parent_id IS NULL OR (SELECT COUNT(*) FROM team_runs z JOIN team_members zm ON zm.id=z.member_id
@@ -179,17 +214,19 @@ async def worker() -> None:
 
 
 def start_worker() -> asyncio.Task:
-    global _worker
+    global _worker, _dirty
+    _dirty = asyncio.Event()  # bound to this event loop (an app started again in one process has a new one)
+    LOCAL.clear()
     _worker = asyncio.create_task(worker())
     return _worker
 
 
 # ------------------------------------------------------------------------------------------- running
 
-def team_config(ws: dict, m: dict, run_id: int, hops: int = 0) -> dict:
+def team_config(ws: dict, m: dict, run_id: int, hops: int = 0, job_id: int | None = None) -> dict:
     return {"ws": ws["id"], "member_id": m["id"], "member": m["name"], "run_id": run_id, "lead": m["is_lead"],
             "groups": permissions.clean_groups(m["groups"]), "max_steps": LEAD_STEPS if m["is_lead"] else STEPS,
-            "hops": hops, "depth": m["depth"]}
+            "hops": hops, "depth": m["depth"], "job_id": job_id}
 
 
 async def prompt_for(team: dict) -> str:
@@ -213,6 +250,12 @@ async def _execute(row: dict) -> None:
                 await _set(run_id, status="cancelled", ended=time.time(), lease_owner=None)
                 if t["assignee_id"] and t["status"] not in ("done", "cancelled"):
                     await task_ready(ws, t)  # to its current assignee, once what it waits for is done
+                _dirty.set()
+                return
+        if row.get("job_id") and not row["turn_id"]:  # not started yet: is the job still active, and this member's?
+            job = await store.one("SELECT status, member_id, removed_at FROM team_jobs WHERE id=?", (row["job_id"],))
+            if not job or job["removed_at"] or job["status"] != "active" or job["member_id"] != m["id"]:
+                await _set(run_id, status="cancelled", ended=time.time(), lease_owner=None)
                 _dirty.set()
                 return
         ctx = await auth.user(ws["uid"])
@@ -286,7 +329,7 @@ async def _set(run_id: int, **values) -> None:
 
 async def launch(ctx, ws: dict, m: dict, row: dict, graph_input, turn_id: str):
     """Start one turn of the member's conversation with the member's tools, and watch it to the end."""
-    team = team_config(ws, m, row["id"], row.get("hops") or 0)
+    team = team_config(ws, m, row["id"], row.get("hops") or 0, row.get("job_id"))
     PROMPTS[row["id"]] = await context.system_section(ws, m)
     message_id = row.get("message_id")
     if row["task_id"] and not message_id:
@@ -423,6 +466,9 @@ async def _finish(ctx, ws: dict, m: dict, row: dict, run, steps: int, tokens: in
         return
     replied = row["id"] in REPLIED
     REPLIED.discard(row["id"])
+    if row.get("job_id"):
+        await _after_job(ws, m, row, status, err, reply)
+        return
     if m["is_lead"] and row["kind"] != "direct" and not replied:
         # a notice the Leader chose not to answer posts nothing; a message from the user always gets an answer
         reply = _from_notes(reply) if row["kind"] == "chat" else ""
@@ -438,6 +484,26 @@ async def _finish(ctx, ws: dict, m: dict, row: dict, run, steps: int, tokens: in
         await _after_task(ws, m, row, status, err)
     elif status == "failed" and not m["is_lead"]:
         await notify_lead(ws, f"{m['name']}'s run failed after {MAX_ATTEMPTS} attempts: {err}")
+
+
+async def _after_job(ws: dict, m: dict, row: dict, status: str, err: str | None, reply: str) -> None:
+    """A run of an ongoing job ended: its result is kept on the job. The Leader hears only of failures here;
+    notable findings come through job_report."""
+    reported = row["id"] in JOB_REPORTED
+    JOB_REPORTED.discard(row["id"])
+    job = await store.one("SELECT * FROM team_jobs WHERE id=?", (row["job_id"],))
+    if not job:
+        return
+    values: dict = {"last_run_id": row["id"], "last_at": time.time()}
+    if status == "failed":
+        values["last_result"] = f"Failed: {err}"[:2000]
+    elif status == "done" and not reported:
+        values["last_result"] = _from_notes(reply)[:2000]
+    await store.run(f"UPDATE team_jobs SET {', '.join(k + '=?' for k in values)} WHERE id=?", (*values.values(), job["id"]))
+    publish_ws(ws, "job", id=job["id"])
+    if status == "failed":
+        await notify_lead(ws, f"{m['name']}'s run of the job {job['title']!r} failed after {MAX_ATTEMPTS} attempts: {err}")
+        await remote_notice(ws, "failed", f"{m['name']}'s run of the job {job['title']} failed: {err}")
 
 
 def _from_notes(text: str) -> str:

@@ -74,7 +74,8 @@ HELP = ("*Agent Teams*\n"
         "• Any text: a message to the Leader\n"
         "• Reply *yes* or *no* to a card (a note may follow), or *approve 12* / *reject 12 reason*\n"
         "• *status*: where the work is · *waiting*: what needs you\n"
-        "• *new:* goal: start a workspace with that goal\n"
+        "• *new:* goal: start a workspace with that goal; the Leader proposes a team\n"
+        "• *start team*: start the team once its cards are approved\n"
         "• *workspaces*, *use 2*: list or switch workspaces · *remote off*: stop this one messaging you\n"
         "• *pause*: stop all work in the workspace now; *resume*: start it again\n"
         "• *mode auto* / *mode manual*: manual also asks before saving records and documents\n"
@@ -430,6 +431,14 @@ def card_text(w: dict, a: dict, who: str, allowed: bool = True) -> str:
         add = d.get("add") or []
         body = f"*{who}* proposes this team:\n" + "\n".join(
             f"• {x.get('name', '')} — {_short(x.get('role', ''), 80)}" for x in add[:10])
+    elif kind == "jobs":
+        lines = [f"• {x.get('title', '')} — {x.get('member', '')}, on "
+                 f"{', '.join(x.get('triggers') or []) or x.get('schedule') or 'the start'}" for x in (d.get("jobs") or [])[:8]]
+        lines += [f"• First run: {x.get('title', '')}" + (f" — {x['assignee']}" if x.get("assignee") else "")
+                  for x in (d.get("kickoff") or [])[:6]]
+        body = f"*{who}* proposes the ongoing work and the first run:\n" + "\n".join(lines)
+        if w.get("phase", "live") != "live":
+            body += "\n\nApproving starts nothing; send *start team* when you are ready."
     elif kind == "decision":
         body = f"*{who}* asks you to decide:\n{_short(summary, 500)}"
     elif kind == "change":
@@ -838,6 +847,16 @@ async def _command(r: dict, row: dict, data: dict, text: str, replied: dict | No
     if word == "confirm" and not rest:
         await _confirm(r)
         return
+    if word == "start" and rest.strip().lower() == "team":
+        try:
+            out = await teams_api.start_team(w, "you via WhatsApp")
+        except store.Refused as e:
+            await reply(r, f"*{w['title']}*: {e}", w)
+            return
+        await reply(r, f"*{w['title']}*: the team is started"
+                       + (f"; {out['tasks']} first-run task(s) run now" if out["tasks"] else "")
+                       + (f"; {out['jobs']} ongoing job(s) are active" if out["jobs"] else "") + ".", w)
+        return
     # an answer to a card: a reply to it, "approve 12 note", or a bare yes/no when only one card is open
     target, note, verdict = await _card_answer(r, w, word, rest, text, replied)
     if target is not None:
@@ -854,15 +873,19 @@ async def _save_settings(r: dict, change: dict) -> None:
 
 async def _new(r: dict, goal: str, data: dict, media: int) -> None:
     """'new <goal>': a workspace with that goal, on Remote control and the default; files sent with it go along."""
-    ws, _ = await teams_api.new_workspace(r["uid"], goal, "auto", via="WhatsApp")
+    ws, _ = await teams_api.new_workspace(r["uid"], goal, "auto", via="WhatsApp", setup=True)
     files = await _media(r, ws, data, media) if media else []
     if files:
         await teams_api.user_message(ws, await store.lead_ref(ws["id"]), "Read the attached files.", files, via="WhatsApp")
+    # No setup steps on WhatsApp: the Leader proposes at once; tools, connectors and schedules can be added on the
+    # page, and the team starts with "start team".
+    await teams_api.propose(await store.workspace(ws["id"]), via="WhatsApp")
     await store.run("UPDATE team_workspaces SET remote=TRUE WHERE id=?", (ws["id"],))
     await store.run("UPDATE team_remote SET default_ws=? WHERE uid=?", (ws["id"], r["uid"]))
     await store.event(ws["id"], "remote", "started from WhatsApp, Remote control on", "you")
     ws = await store.workspace(ws["id"])
-    await reply(r, f"Started a workspace: _{_var(goal, 200)}_\nIts Leader will write to you here. Messages now go to it.", ws)
+    await reply(r, f"Started a workspace: _{_var(goal, 200)}_\nIts Leader will propose a team here. Approve the cards,"
+                   " then send *start team*. Messages now go to it.", ws)
 
 
 async def rules_text(w: dict) -> str:
@@ -947,7 +970,8 @@ async def status_text(w: dict) -> str:
         "  WHERE r.workspace_id=w.id AND r.status='running') AS working,"
         " (SELECT COUNT(*) FROM team_runs r WHERE r.workspace_id=w.id AND r.status='queued') AS queued"
         " FROM team_workspaces w WHERE w.id=?", (w["id"],))
-    lines = [f"*{w['title']}* · {store.STAGE_LABEL.get(w['stage'], w['stage'])}" + (" · paused" if w["paused"] else ""),
+    phase = {"setup": " · being set up", "proposing": " · waiting to start (send *start team*)"}.get(w.get("phase"), "")
+    lines = [f"*{w['title']}* · {store.STAGE_LABEL.get(w['stage'], w['stage'])}" + phase + (" · paused" if w["paused"] else ""),
              f"Tasks: {s['done']} of {s['tasks']} done" + (f", {s['blocked']} blocked" if s["blocked"] else ""),
              f"Working: {s['working']}" if s["working"] else "Working: nobody right now"
              + (f" ({s['queued']} queued)" if s["queued"] else "")]

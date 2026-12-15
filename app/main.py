@@ -2,7 +2,7 @@
 approving what matters. A standalone FastAPI app: its own sign-in, its own Postgres schema, its own tools.
 
 Startup: the database (tables of every part), the LangGraph checkpointer, the agent graph, tool packs, then the
-team run queue's worker, the WhatsApp worker and a daily sweep.
+team run queue's worker, the scheduler of the workspaces' schedules, the WhatsApp worker and a daily sweep.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from psycopg_pool import AsyncConnectionPool
 from . import auth, db as pg, mcp_server, records, settings, vault
 from .engine import graph as engine, models, refs, runner
 from .tools import api_packs, mcp_client, packs, registry, web  # noqa: F401 - web registers the research tools
-from .teams import api as teams_api, claims, remote, runs, store, tools as team_tools  # noqa: F401
+from .teams import api as teams_api, claims, remote, runs, store, tools as team_tools, triggers  # noqa: F401
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("agent_teams")
@@ -94,6 +94,7 @@ async def _sweep_forever() -> None:
         try:
             await runner.sweep()
             await store.run("DELETE FROM team_claims WHERE until < ?", (time.time(),))
+            await triggers.sweep()
         except Exception:
             log.exception("the sweep failed")
         await asyncio.sleep(6 * 3600)
@@ -113,6 +114,7 @@ async def lifespan(app: FastAPI):
         await saver.setup()
         await auth.create_tables(db)
         await store.create_tables(db)
+        await triggers.create_tables(db)
         for statement in records.TABLES:
             await db.execute(statement)
         await mcp_client.create_tables(db)
@@ -134,6 +136,8 @@ async def lifespan(app: FastAPI):
         if state.get("workers", True):
             worker = runs.start_worker()
             stack.callback(worker.cancel)
+            scheduler = triggers.start_scheduler()
+            stack.callback(scheduler.cancel)
             remote.HOOKS.update(save_file=runner.save_file)
             remote_worker = remote.start_worker()
             stack.callback(remote_worker.cancel)
@@ -241,6 +245,7 @@ app.include_router(conversation)
 app.include_router(records.make_router(_mine))
 app.include_router(mcp_server.make_router())
 app.include_router(remote.make_router())
+app.include_router(triggers.make_router())  # connectors (/hooks/...), schedules, jobs, workspace keys
 app.include_router(teams_api.make_router({
     "profiles": models.PROFILES, "default_profile": models.DEFAULT_PROFILE, "profile_label": models.label,
     "small_profile": models.SMALL_PROFILE, "running": runner.running, "resume": conversation.team_resume,

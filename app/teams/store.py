@@ -136,7 +136,14 @@ TABLES = [
         until DOUBLE PRECISION NOT NULL)""",
     "ALTER TABLE team_runs ADD COLUMN IF NOT EXISTS files TEXT",  # attachment ids the user sent with the message
     "ALTER TABLE team_workspaces ADD COLUMN IF NOT EXISTS remote BOOLEAN NOT NULL DEFAULT FALSE",  # remote.py
+    # setup (the page's setup steps; nothing runs), proposing (only the Leader runs), live (started). Workspaces
+    # from before setup existed are live.
+    "ALTER TABLE team_workspaces ADD COLUMN IF NOT EXISTS phase TEXT NOT NULL DEFAULT 'live'",
+    "ALTER TABLE team_runs ADD COLUMN IF NOT EXISTS job_id BIGINT",  # a run of an ongoing job (triggers.py)
+    "ALTER TABLE team_runs ADD COLUMN IF NOT EXISTS event_id BIGINT",  # the event that queued it
+    "CREATE INDEX IF NOT EXISTS team_runs_job ON team_runs (job_id, status) WHERE job_id IS NOT NULL",
 ]
+PHASES = ("setup", "proposing", "live")
 
 
 async def create_tables(db: pg.AsyncDatabase) -> None:
@@ -149,7 +156,7 @@ async def create_tables(db: pg.AsyncDatabase) -> None:
 # ------------------------------------------------------------------------------------------- reads
 
 LISTING = """
-SELECT w.id, w.title, w.stage, w.summary, w.paused, w.remote, w.updated,
+SELECT w.id, w.title, w.stage, w.summary, w.paused, w.remote, w.updated, w.phase,
   (SELECT COUNT(*) FROM team_approvals a WHERE a.workspace_id=w.id AND a.status='open') AS waiting,
   (SELECT COUNT(*) FROM team_tasks t WHERE t.workspace_id=w.id AND t.status<>'cancelled') AS tasks,
   (SELECT COUNT(*) FROM team_tasks t WHERE t.workspace_id=w.id AND t.status='done') AS done,
@@ -192,14 +199,27 @@ SELECT row_to_json(w) AS ws,
     SELECT DISTINCT ON (key) id, key, version, kind, title, summary, author, status, task_ids, created
     FROM team_artifacts WHERE workspace_id=w.id ORDER BY key, version DESC) a) AS artifacts,
  (SELECT COALESCE(json_agg(r ORDER BY r.id DESC), '[]') FROM (
-    SELECT id, member_id, task_id, kind, status, attempt, thread_id, turn_id, tokens, steps, error,
+    SELECT id, member_id, task_id, job_id, kind, status, attempt, thread_id, turn_id, tokens, steps, error,
       left(reply, 300) AS reply, created, started, ended
     FROM team_runs WHERE workspace_id=w.id ORDER BY id DESC LIMIT 60) r) AS runs,
  (SELECT COALESCE(json_agg(s ORDER BY s.id), '[]') FROM (
     SELECT s.id, s.slug, s.name, s.description, s.fields, s.key_field,
       (SELECT COUNT(*) FROM record_rows x WHERE x.set_id=s.id AND x.deleted_at IS NULL) AS rows
     FROM record_sets s WHERE s.workspace_id=w.id AND s.archived_at IS NULL) s) AS records,
- (SELECT COUNT(*) FROM mcp_servers WHERE workspace_id=w.id AND enabled) + (SELECT COUNT(*) FROM api_packs WHERE workspace_id=w.id AND enabled) AS connected
+ (SELECT COUNT(*) FROM mcp_servers WHERE workspace_id=w.id AND enabled) + (SELECT COUNT(*) FROM api_packs WHERE workspace_id=w.id AND enabled) AS connected,
+ (SELECT COALESCE(json_agg(t ORDER BY t.id), '[]') FROM (
+    SELECT id, kind, name, description, cron, tz, next_at, token_prefix, signing_secret <> '' AS signed,
+      left(sample, 4000) AS sample, last_fired, enabled, created, created_by, token_sealed <> '' AS url_kept
+    FROM team_triggers WHERE workspace_id=w.id AND removed_at IS NULL) t) AS triggers,
+ (SELECT COALESCE(json_agg(j ORDER BY j.id), '[]') FROM (
+    SELECT j.id, j.member_id, m.name AS member, j.title, j.instructions, j.output, j.trigger_ids, j.status,
+      left(j.memory, 3000) AS memory, j.last_run_id, j.last_result, j.last_at, j.max_runs_per_day, j.runs_day,
+      j.runs_today, j.run_at_start, j.proposed_by, j.created
+    FROM team_jobs j LEFT JOIN team_members m ON m.id=j.member_id
+    WHERE j.workspace_id=w.id AND j.removed_at IS NULL) j) AS jobs,
+ (SELECT COALESCE(json_agg(e ORDER BY e.id DESC), '[]') FROM (
+    SELECT e.id, e.trigger_id, e.source, left(e.payload, 600) AS payload, e.status, e.routed, e.received
+    FROM team_trigger_events e WHERE e.workspace_id=w.id ORDER BY e.id DESC LIMIT 20) e) AS events
 FROM team_workspaces w WHERE w.id=? AND w.uid=? AND w.deleted_at IS NULL
 """
 
@@ -228,6 +248,10 @@ async def workspace_view(workspace_id: str, uid: int) -> dict | None:
         a["task_ids"] = _json(a["task_ids"], [])
     for s in out["records"]:
         s["fields"] = _json(s["fields"], [])
+    for j in out["jobs"]:
+        j["trigger_ids"] = _json(j["trigger_ids"], [])
+    for e in out["events"]:
+        e["routed"] = _json(e["routed"], [])
     return out
 
 
@@ -249,22 +273,22 @@ async def touch(workspace_id: str) -> None:
 
 # ------------------------------------------------------------------------------------------- workspaces
 
-async def create_workspace(uid: int, goal: str, mode: str = "auto") -> dict:
+async def create_workspace(uid: int, goal: str, mode: str = "auto", phase: str = "live") -> dict:
     workspace_id = uuid.uuid4().hex
     title = re.sub(r"\s+", " ", goal).strip()[:60] or "New workspace"
     t = now()
     # One round trip (each costs ~250 ms to Neon): the workspace and its goal, the row back.
     return await one(
-        "WITH w AS (INSERT INTO team_workspaces (id, uid, title, goal, mode, created, updated)"
-        " VALUES (?,?,?,?,?,?,?) RETURNING *),"
+        "WITH w AS (INSERT INTO team_workspaces (id, uid, title, goal, mode, phase, created, updated)"
+        " VALUES (?,?,?,?,?,?,?,?) RETURNING *),"
         " c AS (INSERT INTO team_context (workspace_id, part, version, body, summary, status, author, created)"
         " SELECT id, 'goal', 1, ?, ?, 'approved', 'you', ? FROM w)"
         " SELECT * FROM w",
-        (workspace_id, uid, title, goal, mode, t, t, goal, goal[:200], t))
+        (workspace_id, uid, title, goal, mode, phase, t, t, goal, goal[:200], t))
 
 
 async def update_workspace(workspace_id: str, **values) -> None:
-    allowed = {"title", "title_by", "stage", "summary", "paused", "mode", "max_runs"}
+    allowed = {"title", "title_by", "stage", "summary", "paused", "mode", "max_runs", "phase"}
     sets = [(k, v) for k, v in values.items() if k in allowed and v is not None]
     if not sets:
         return

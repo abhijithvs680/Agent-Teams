@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from ..engine import models
 from ..tools import registry
-from . import context, permissions, runs, store
+from . import context, permissions, runs, store, triggers
 
 
 def _team(config: RunnableConfig) -> dict:
@@ -355,9 +355,112 @@ async def team_propose_change(change: str, impact: str, config: RunnableConfig,
     return "The change waits for the user."
 
 
+class JobIn(BaseModel):
+    member: str = Field(description="The member who holds the job, by name (a member on the team, or on your team card)")
+    title: str = Field(description="A short title, different for every job, e.g. 'Watch new orders for fraud'")
+    instructions: str = Field(description="What to do on each run, what to check, what counts as notable")
+    triggers: list[str] = Field(default_factory=list, description="Names of this workspace's connectors and schedules that wake it")
+    schedule: str = Field(default="", description="Or a schedule of its own: a cron line, e.g. '0 9 * * 1-5' (at most every 5 minutes)")
+    tz: str = Field(default="UTC", description="The schedule's time zone, e.g. Asia/Kolkata")
+    output: str = Field(default="", description="Where results go: a record set's name, an artifact key, or both")
+    max_runs_per_day: int = Field(default=24, ge=1, le=288, description="A cap on runs a day (cost guard)")
+    run_at_start: bool = Field(default=False, description="Run once when the team is started (a first pass)")
+
+
+class KickoffIn(BaseModel):
+    title: str
+    assignee: str = Field(default="", description="The member, by name")
+    description: str = ""
+    expected_output: str = ""
+    acceptance: list[str] = Field(default_factory=list, description="Checkable acceptance criteria")
+
+
+@tool
+async def team_propose_jobs(reason: str, config: RunnableConfig, jobs: list[JobIn] | None = None,
+                            kickoff: list[KickoffIn] | None = None) -> str:
+    """Propose the team's work on a card the user approves or edits: ongoing jobs (work that does not finish:
+    monitoring, research kept current, reacting to events; each held by one member and woken by connectors or
+    schedules) and the first run (kickoff tasks that start when the team is started, such as checking that the
+    tools and connectors work). You are told the outcome."""
+    _, ws, m = await _me(config)
+    known = {x["name"].lower() for x in await store.members(ws["id"])}
+    for card in await store.rows("SELECT detail FROM team_approvals WHERE workspace_id=? AND kind='team' AND status IN"
+                                 " ('open', 'approved')", (ws["id"],)):
+        known |= {str(a.get("name", "")).lower() for a in json.loads(card["detail"]).get("add", [])}
+    plan, kick = [], []
+    for j in jobs or []:
+        if j.member.strip().lower() not in known:
+            raise store.Refused(f"No member named {j.member!r} on the team or on a team card; propose the team first.")
+        for name in j.triggers:
+            await triggers.trigger_named(ws["id"], name)
+        if j.schedule.strip():
+            triggers.check_schedule(j.schedule, j.tz)
+            triggers.zone(j.tz)
+        if not j.triggers and not j.schedule.strip() and not j.run_at_start:
+            raise store.Refused(f"The job {j.title!r} has nothing that wakes it: give it connectors or schedules by "
+                                "name, a schedule of its own, or run_at_start.")
+        plan.append(j.model_dump())
+    for k in kickoff or []:
+        if k.assignee.strip() and k.assignee.strip().lower() not in known:
+            raise store.Refused(f"No member named {k.assignee!r} on the team or on a team card.")
+        kick.append(k.model_dump())
+    if not plan and not kick:
+        raise store.Refused("Nothing to propose: give jobs, kickoff tasks or both.")
+    summary = ", ".join(filter(None, [f"{len(plan)} ongoing job{'s' if len(plan) != 1 else ''}" if plan else "",
+                                      f"{len(kick)} first-run task{'s' if len(kick) != 1 else ''}" if kick else ""]))
+    card = await store.open_approval(ws["id"], "jobs", m["name"], f"The work: {summary}",
+                                     {"jobs": plan, "kickoff": kick, "reason": reason[:1000]}, member_id=m["id"])
+    runs.publish_ws(ws, "message", message=card.pop("message"))
+    runs.publish_ws(ws, "needs_you", approval=card, member=m["name"])
+    return "The proposal is on a card for the user. You are told when they answer."
+
+
+@tool
+async def team_pause_job(job: str, reason: str, config: RunnableConfig) -> str:
+    """Pause an ongoing job (by title) that misbehaves or is no longer needed; the user can resume it."""
+    _, ws, m = await _me(config)
+    j = await triggers.job_named(ws["id"], job)
+    await triggers.change_job(ws, j["id"], status="paused", by=m["name"])
+    msg = await store.post(ws["id"], m["name"], "note", f"{m['name']} paused the job {j['title']}: {reason[:300]}",
+                           {"member_id": m["id"], "job_id": j["id"]})
+    runs.publish_ws(ws, "message", message=msg)
+    return f"Paused {j['title']}."
+
+
+@tool
+async def job_report(summary: str, config: RunnableConfig, notes: str = "", notable: bool = False) -> str:
+    """End a run of an ongoing job: summary is what this run found or did (short; a quiet run says so in one
+    line); notes are your notes for the next run of this job (what you checked, the last item seen, open
+    questions), replacing the earlier ones; notable=true only when the Leader or the user should know now."""
+    team, ws, m = await _me(config)
+    if not team.get("job_id"):
+        raise store.Refused("job_report is for runs of an ongoing job; report a task with team_update_task.")
+    j = await store.one("SELECT * FROM team_jobs WHERE id=?", (team["job_id"],))
+    if not j:
+        raise store.Refused("The job was removed.")
+    summary = summary.strip()[:2000]
+    if not summary:
+        raise store.Refused("Give a summary, even a one-line one.")
+    await store.run("UPDATE team_jobs SET last_result=?, memory=?, last_at=?, last_run_id=? WHERE id=?",
+                    (summary, notes.strip()[:3000] or j["memory"], store.now(), team["run_id"], j["id"]))
+    runs.JOB_REPORTED.add(team["run_id"])
+    await store.event(ws["id"], "job", f"{j['title']}: {summary[:200]}" + (" (notable)" if notable else ""), m["name"],
+                      team["run_id"])
+    runs.publish_ws(ws, "job", id=j["id"])
+    if notable:
+        msg = await store.post(ws["id"], m["name"], "member", f"**{j['title']}**: {summary}",
+                               {"member_id": m["id"], "job_id": j["id"], "run_id": team["run_id"]})
+        runs.publish_ws(ws, "message", message=msg)
+        if not m["is_lead"]:
+            await runs.notify_lead(ws, f"{m['name']} reported on the job {j['title']!r} (notable): {summary}")
+        await runs.remote_notice(ws, "replies", f"{j['title']}: {summary}", who=m["name"])
+    return "Reported. End your run now."
+
+
 for _t, _g in [(team_board, "always"), (team_update_task, "always"), (team_message, "always"),
                (team_comment, "always"), (team_read_artifact, "always"), (team_write_artifact, "report"),
                (team_delegate, "subagents"), (team_reply, "coordinate"), (team_create_task, "coordinate"),
                (team_assign_task, "coordinate"), (team_propose_team, "coordinate"), (team_propose_context, "coordinate"),
-               (team_set_stage, "coordinate"), (team_record_decision, "coordinate"), (team_propose_change, "coordinate")]:
+               (team_set_stage, "coordinate"), (team_record_decision, "coordinate"), (team_propose_change, "coordinate"),
+               (team_propose_jobs, "coordinate"), (team_pause_job, "coordinate"), (job_report, "always")]:
     registry.add(_t, _g, source="team")

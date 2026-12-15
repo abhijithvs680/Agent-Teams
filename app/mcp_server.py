@@ -5,8 +5,12 @@ response out; no server-sent stream). Every request carries an API key made on t
 `Authorization: Bearer at_...`. A key acts as the user who made it and sees only that user's workspaces.
 
 Tools: list_workspaces, get_workspace, list_record_sets, query_records, record_history, list_artifacts,
-read_artifact, list_actions, message_leader (queues a message for the workspace's Leader; the only tool that
-changes anything, and only adds a message).
+read_artifact, list_actions, list_triggers, message_leader (queues a message for the workspace's Leader) and
+fire_trigger (sends an event to one of the workspace's connectors, which wakes the members whose jobs it is bound
+to). Those two are the only tools that change anything.
+
+A workspace key (`atw_...`, made in that workspace's connectors) reaches only its own workspace: it lists and
+fires that workspace's triggers and reads its records and artifacts, nothing else.
 """
 from __future__ import annotations
 
@@ -17,7 +21,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from . import auth, records, settings
-from .teams import api as teams_api, store
+from .teams import api as teams_api, store, triggers
 
 log = logging.getLogger("agent_teams.mcp_server")
 PROTOCOL = "2025-06-18"
@@ -55,6 +59,15 @@ TOOLS = [
                                             "approved, and the result.",
      "inputSchema": _schema({**WS, "limit": {"type": "integer", "default": 50}}, ["workspace_id"]),
      "annotations": {"readOnlyHint": True}},
+    {"name": "list_triggers", "description": "The workspace's connectors (which other systems send events to) and "
+                                             "schedules, with what each means and the jobs each wakes.",
+     "inputSchema": _schema(WS, ["workspace_id"]), "annotations": {"readOnlyHint": True}},
+    {"name": "fire_trigger", "description": "Send an event to one of the workspace's connectors (by name or id): the "
+                                           "members whose ongoing jobs it is bound to are woken with the payload. "
+                                           "`dedupe` is a unique id for the event; a repeat is ignored.",
+     "inputSchema": _schema({**WS, "trigger": {"type": "string"}, "payload": {},
+                             "dedupe": {"type": "string"}}, ["workspace_id", "trigger"]),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False}},
     {"name": "message_leader", "description": "Send a message to the workspace's Leader, as the user. The Leader "
                                              "reads it in its next run and answers in the workspace.",
      "inputSchema": _schema({**WS, "text": {"type": "string"}}, ["workspace_id", "text"]),
@@ -62,18 +75,44 @@ TOOLS = [
 ]
 
 
+SCOPED = {"list_triggers", "fire_trigger", "list_record_sets", "query_records", "record_history", "list_artifacts",
+          "read_artifact"}  # what a workspace key may call
+
+
 class ToolError(Exception):
     pass
 
 
+class Scoped:
+    """A workspace key's caller: one workspace, the SCOPED tools only."""
+
+    def __init__(self, ws: dict):
+        self.ws = ws
+        self.uid = ws["uid"]
+
+
+def tools_for(ident) -> list[dict]:
+    if isinstance(ident, Scoped):
+        return [{**t, "inputSchema": {**t["inputSchema"], "required": [r for r in t["inputSchema"]["required"]
+                                                                          if r != "workspace_id"]}}
+                for t in TOOLS if t["name"] in SCOPED]
+    return TOOLS
+
+
 async def _ws(ident, args: dict) -> dict:
+    if isinstance(ident, Scoped):  # the key's own workspace, whatever the arguments say
+        if args.get("workspace_id") not in (None, "", ident.ws["id"]):
+            raise ToolError("This key reaches one workspace only.")
+        return ident.ws
     try:
         return await store.workspace(str(args.get("workspace_id", "")), ident.uid)
     except LookupError:
         raise ToolError("No such workspace. Use list_workspaces for the ids.")
 
 
-async def call(ident: auth.Identity, name: str, args: dict):
+async def call(ident, name: str, args: dict):
+    if isinstance(ident, Scoped) and name not in SCOPED:
+        raise ToolError(f"A workspace key cannot use {name}.")
     if name == "list_workspaces":
         return [{k: w.get(k) for k in ("id", "title", "goal", "stage", "paused", "updated", "tasks", "done", "members")}
                 for w in await store.listing(ident.uid)]
@@ -120,6 +159,22 @@ async def call(ident: auth.Identity, name: str, args: dict):
         return pick
     if name == "list_actions":
         return await store.actions(ws["id"], limit=min(int(args.get("limit", 50)), 200))
+    if name == "list_triggers":
+        jobs = await triggers.jobs_of(ws["id"])
+        return [{**{k: v for k, v in triggers.public(t).items() if k not in ("token_prefix", "url_kept")},
+                 "jobs": [j["title"] for j in jobs if t["id"] in j["trigger_ids"] and j["status"] == "active"]}
+                for t in await triggers.triggers_of(ws["id"])]
+    if name == "fire_trigger":
+        try:
+            t = await triggers.trigger_named(ws["id"], str(args.get("trigger", "")))
+        except store.Refused as e:
+            raise ToolError(str(e))
+        payload = triggers.as_payload(args.get("payload"))
+        if len(payload.encode()) > triggers.MAX_BODY:
+            raise ToolError(f"The payload is over {triggers.MAX_BODY // 1024} KB.")
+        if not triggers.rate_ok(t["id"]):
+            raise ToolError("Too many events; try again in a minute.")
+        return await triggers.fire(t, payload, "mcp", args.get("dedupe"))
     raise ToolError(f"Unknown tool {name!r}.")
 
 
@@ -145,7 +200,7 @@ async def handle(ident: auth.Identity, msg: dict) -> dict | None:
     if method == "ping":
         return _ok(rid, {})
     if method == "tools/list":
-        return _ok(rid, {"tools": TOOLS})
+        return _ok(rid, {"tools": tools_for(ident)})
     if method == "tools/call":
         name, args = params.get("name", ""), params.get("arguments") or {}
         try:
@@ -168,7 +223,12 @@ def make_router() -> APIRouter:
     @r.post("/mcp")
     async def mcp(request: Request):
         header = request.headers.get("authorization", "")
-        ident = await auth.from_api_key(header[7:].strip()) if header.lower().startswith("bearer ") else None
+        key = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if key.startswith("atw_"):
+            ws = await triggers.key_workspace(key)
+            ident = Scoped(ws) if ws else None
+        else:
+            ident = await auth.from_api_key(key) if key else None
         if not ident:
             return JSONResponse({"error": "Use an API key: Authorization: Bearer at_..."}, status_code=401,
                                 headers={"WWW-Authenticate": "Bearer"})

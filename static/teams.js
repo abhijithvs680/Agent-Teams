@@ -11,7 +11,7 @@
     remote: null, remoteCode: null, recs: null, recSet: null, recSearch: '', recPage: null,
   };
   const app = $('app');
-  const LABEL_TAB = { conversation: 'Conversation', review: 'Review', overview: 'Overview', team: 'Team', tasks: 'Tasks', records: 'Records', artifacts: 'Artifacts', actions: 'Actions', activity: 'Activity' };
+  const LABEL_TAB = { conversation: 'Conversation', review: 'Review', overview: 'Overview', team: 'Team', tasks: 'Tasks', jobs: 'Jobs', records: 'Records', artifacts: 'Artifacts', actions: 'Actions', activity: 'Activity' };
   const COLS = [['To do', ['backlog', 'ready']], ['In progress', ['in_progress', 'waiting', 'review']], ['Blocked', ['blocked']], ['Done', ['done']]];
   const STATUS_WORD = { backlog: 'backlog', ready: 'ready', in_progress: 'in progress', waiting: 'waiting on subtasks', review: 'review', blocked: 'blocked', done: 'done', cancelled: 'cancelled' };
   // A button that starts a change shows a spinner until the server answers: every request goes to the database a few
@@ -165,7 +165,7 @@
     $('tCards').innerHTML = cards.map(w => {
       const pct = w.tasks ? Math.round(100 * w.done / w.tasks) : 0;
       const dot = w.waiting ? 'wait' : w.running ? 'run' : w.tasks && w.done === w.tasks ? 'ok' : '';
-      const status = w.paused ? 'Stopped' : w.running ? `${esc(w.working || '')} working` : w.waiting ? 'Waiting for you' : w.tasks && w.done === w.tasks ? 'Completed' : 'Idle';
+      const status = w.phase === 'setup' ? 'Being set up' : w.phase === 'proposing' ? (w.waiting ? 'Proposal waiting for you' : 'Waiting to start') : w.paused ? 'Stopped' : w.running ? `${esc(w.working || '')} working` : w.waiting ? 'Waiting for you' : w.tasks && w.done === w.tasks ? 'Completed' : 'Idle';
       const stage = (T.meta?.stages.find(s => s.id === w.stage) || {}).label || w.stage;
       return `<button type="button" class="ws-card${w.id === T.id ? ' on' : ''}" data-id="${w.id}">
         <span class="r"><b>${esc(w.title)}</b>${w.waiting ? `<span class="wait-n" title="Waiting for you">${w.waiting}</span>` : ''}</span>
@@ -359,13 +359,13 @@
     setUrl(null);
     $('tTitle').textContent = 'New workspace'; $('tMeta').textContent = ''; $('tTabs').innerHTML = ''; $('tComposer').hidden = true;
     $('tCol').innerHTML = `<div class="t-empty"><span class="mark big" aria-hidden="true"></span>
-      <h2>What should the team work on?</h2><p>Describe the goal. The Leader names the workspace, proposes a team for you to edit, plans the work as tasks and keeps it moving. Every question and approval comes to you here.</p>
+      <h2>What should the team work on?</h2><p>Describe the goal: a piece of work to finish, or something to keep doing, like watching, researching or reacting to events. Next you connect tools, the systems that call the team, and schedules; then the Leader proposes a team for you to edit. Nothing runs until you press Start.</p>
       <form class="composer t-goal" id="tGoalForm">
         <div id="tGoalFiles" class="file-list" aria-live="polite"></div><div id="tGoalErr" role="alert" class="file-error" hidden></div>
         <textarea id="tGoal" rows="4" placeholder="e.g. Review our customer-data practices against the DPDP Act: list every gap with its risk and a fix, and keep the findings as records the compliance dashboard can read. Or attach the task as a file."></textarea>
         <div class="bar"><button type="button" class="mode-btn" id="tGoalAttach" title="Attach the task as files · or paste or drop them here · up to 5 files, 50 MB each">＋ Attach</button>
-          <span class="hint">Enter to start · Shift+Enter for a new line</span>
-          <button class="btn primary t-start" type="submit">Start workspace</button></div></form></div>`;
+          <span class="hint">Enter for the next step · Shift+Enter for a new line</span>
+          <button class="btn primary t-start" type="submit">Next: tools</button></div></form></div>`;
     insp.innerHTML = `<div class="box"><h4><span>How Teams works</span></h4><div class="muted">One workspace has one team: a Leader you talk to, and members it proposes or you add, with any name and role. Up to ${T.meta?.max_runs || 8} members work at the same time. Each member's work is its own conversation you can open, with every step and approval.</div></div>`;
     const files = attachBox($('tGoalForm'), $('tGoal'), $('tGoalAttach'), $('tGoalFiles'), $('tGoalErr'));
     $('tGoal').oninput = () => { const g = $('tGoal'); g.style.height = 'auto'; g.style.height = Math.min(g.scrollHeight, 320) + 'px'; };
@@ -376,7 +376,7 @@
       const btn = $('tGoalForm').querySelector('.t-start'); btn.disabled = true; $('tGoal').disabled = true;
       try {
         const attachment_ids = await files.upload();
-        const w = await post('/workspaces', { goal, attachment_ids });
+        const w = await post('/workspaces', { goal, attachment_ids, setup: true });
         files.clear(); await Promise.all([openWs(w.id), loadList()]);  // side by side, not one after the other
       } catch (err) { files.error(err.message); btn.disabled = false; $('tGoal').disabled = false; }
     };
@@ -392,7 +392,7 @@
 
   async function openWs(id) {
     leaveAgent(false);
-    if (T.id !== id) { T.recSet = null; T.recPage = null; T.recSearch = ''; T.newSet = false; T.tab = 'conversation'; T.sel = { member: null, task: null, artifact: null, run: null }; T.adding = false; T.newTask = false; T.changes = null; T.activity = null; T.live = {}; T.stream = {}; T.older = []; T.olderKnown = false; T.hasOlder = false; T.stepOpen = new Set(); T.grpOpen = new Set(); T.runCache = new Map(); T.unseen = 0; }
+    if (T.id !== id) { T.recSet = null; T.recPage = null; T.recSearch = ''; T.newSet = false; T.tab = null; T.wiz = newWiz(); T.sel = { member: null, task: null, artifact: null, run: null }; T.adding = false; T.newTask = false; T.changes = null; T.activity = null; T.live = {}; T.stream = {}; T.older = []; T.olderKnown = false; T.hasOlder = false; T.stepOpen = new Set(); T.grpOpen = new Set(); T.runCache = new Map(); T.unseen = 0; }
     T.id = id; T.msgNodes = new Map(); paintList(); setUrl(id);
     $('tCol').innerHTML = '<div class="muted">Loading workspace…</div>';
     try { await loadView(); } catch (e) { $('tCol').textContent = e.message; }
@@ -417,12 +417,13 @@
     const w = T.ws.ws, tasks = T.ws.tasks.filter(t => t.status !== 'cancelled');
     const done = tasks.filter(t => t.status === 'done').length, tokens = T.ws.members.reduce((n, m) => n + Number(m.tokens || 0), 0);
     if (document.activeElement !== $('tTitle')) $('tTitle').textContent = w.title;
-    $('tMeta').textContent = `${stageLabel(w.stage)} · ${done} of ${tasks.length} tasks done · ${fmtK(tokens)} tokens${w.paused ? ' · stopped' : ''}`;
+    if (!T.tab || (T.tab === 'setup' && !setupOn())) T.tab = setupOn() ? 'setup' : 'conversation';
+    $('tMeta').textContent = setupOn() ? (w.phase === 'setup' ? 'Being set up · nothing runs yet' : 'Waiting for you to start the team') : `${stageLabel(w.stage)} · ${done} of ${tasks.length} tasks done · ${fmtK(tokens)} tokens${w.paused ? ' · stopped' : ''}`;
     const open = T.ws.approvals.filter(a => a.status === 'open').length;
-    const counts = { review: open || '', team: T.ws.members.filter(m => !m.removed_at).length, tasks: tasks.length ? `${done}/${tasks.length}` : '', records: T.ws.records.length || '', artifacts: T.ws.artifacts.length || '' };
+    const counts = { jobs: (T.ws.jobs || []).length || '', review: open || '', team: T.ws.members.filter(m => !m.removed_at).length, tasks: tasks.length ? `${done}/${tasks.length}` : '', records: T.ws.records.length || '', artifacts: T.ws.artifacts.length || '' };
     const card = T.list.find(x => x.id === T.id);  // the sidebar card shows the same numbers as the header, without waiting for its own refresh
     if (card && (card.done !== done || card.tasks !== tasks.length || card.waiting !== open)) { Object.assign(card, { done, tasks: tasks.length, waiting: open }); paintList(); }
-    $('tTabs').innerHTML = Object.entries(LABEL_TAB).map(([k, v]) => `<button type="button" role="tab" data-tab="${k}" aria-selected="${T.tab === k}">${v}${counts[k] ? `<span class="n">${counts[k]}</span>` : ''}</button>`).join('');
+    $('tTabs').innerHTML = Object.entries(setupOn() ? { setup: 'Setup', ...LABEL_TAB } : LABEL_TAB).map(([k, v]) => `<button type="button" role="tab" data-tab="${k}" aria-selected="${T.tab === k}">${v}${counts[k] ? `<span class="n">${counts[k]}</span>` : ''}</button>`).join('');
     $('tComposer').hidden = T.tab !== 'conversation';
     paintTab(); paintInsp();
   }
@@ -446,7 +447,9 @@
     if (T.tab === 'conversation') return paintConversation(!T.msgNodes?.size);
     T.msgNodes = new Map();
     if (T.tab === 'review') return paintReview();
-    const f = { overview: overviewHtml, team: teamHtml, tasks: tasksHtml, records: recordsHtml, artifacts: artifactsHtml, actions: actionsHtml, activity: activityHtml }[T.tab];
+    if (T.tab === 'setup') return paintSetup();
+    if (T.tab === 'jobs' && editing()) { paintSamples(); return; }  // not redrawn under a form being filled in
+    const f = { jobs: jobsHtml, overview: overviewHtml, team: teamHtml, tasks: tasksHtml, records: recordsHtml, artifacts: artifactsHtml, actions: actionsHtml, activity: activityHtml }[T.tab];
     // A wide table keeps where it was scrolled to when the tab is drawn again (a row picked, a row added).
     const wide = [...col.querySelectorAll('.rec-wrap')].map(n => [n.scrollLeft, n.scrollTop]);
     col.innerHTML = f();
@@ -597,7 +600,26 @@
     const mem = memberById(m.ref?.member_id);
     return mem && (mem.live || T.live[mem.id]) && m === allMsgs().filter(x => x.kind === 'step' && x.ref?.member_id === mem.id).at(-1) ? 'running' : 'stopped';
   }
-  const CARD_ICON = { team: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0M16 4a3 3 0 0 1 0 6M21 20a6 6 0 0 0-3-5"/></svg>' };
+  const CARD_ICON = { team: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0M16 4a3 3 0 0 1 0 6M21 20a6 6 0 0 0-3-5"/></svg>', jobs: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>' };
+  // One ongoing job on the jobs card: who holds it, what wakes it, a cost cap; the instructions open on request.
+  function jobRow(j, i) {
+    const trig = T.ws.triggers || [];
+    return `<div class="prow jrow" data-i="${i}"><input class="t-in name jt" value="${esc(j.title)}" aria-label="Job title" style="width:200px"><input class="t-in jm" value="${esc(j.member)}" list="tMemberNames" aria-label="Member" style="width:150px">
+      <span class="rowf">${trig.map(t => `<button type="button" class="chip" data-trig="${esc(t.name)}" aria-pressed="${(j.triggers || []).some(n => n.toLowerCase() === t.name.toLowerCase())}" title="${esc(t.kind === 'schedule' ? t.cron + ' · ' + t.tz : t.description || 'connector')}">${t.kind === 'schedule' ? '⏱ ' : '⇢ '}${esc(t.name)}</button>`).join('')}</span>
+      <input class="t-in js" value="${esc(j.schedule || '')}" placeholder="own schedule (cron)" aria-label="Its own schedule" style="width:140px" spellcheck="false">
+      <label class="muted" style="font-size:12px;display:flex;gap:4px;align-items:center"><input type="number" class="t-in jc" min="1" max="288" value="${Number(j.max_runs_per_day) || 24}" style="width:64px" aria-label="Runs a day at most">a day</label>
+      <label class="muted" style="font-size:12px;display:flex;gap:4px;align-items:center"><input type="checkbox" class="jr"${j.run_at_start ? ' checked' : ''}>run at start</label>
+      <button type="button" class="sm" data-drop title="Leave out">✕</button>
+      <details style="flex-basis:100%"><summary class="muted">Instructions and output</summary><textarea class="t-in ji" rows="3" aria-label="Instructions">${esc(j.instructions || '')}</textarea><input class="t-in jo" value="${esc(j.output || '')}" placeholder="Where results go: a record set or an artifact" aria-label="Output" style="margin-top:6px"></details></div>`;
+  }
+  function kickRow(k, i) {
+    return `<div class="prow krow" data-i="${i}"><span class="muted" style="font-size:12px">First run</span><input class="t-in role kt" value="${esc(k.title)}" aria-label="Task"><input class="t-in ka" value="${esc(k.assignee || '')}" list="tMemberNames" placeholder="the Leader assigns it" aria-label="Member" style="width:150px"><button type="button" class="sm" data-drop title="Leave out">✕</button>${(k.acceptance || []).length ? `<div class="muted" style="flex-basis:100%;font-size:12px">Done when: ${esc(k.acceptance.join('; '))}</div>` : ''}</div>`;
+  }
+  function memberNames() {  // the team, and the names on a team card still open, for the jobs card's member fields
+    const names = new Set(T.ws.members.filter(m => !m.removed_at).map(m => m.name));
+    for (const a of T.ws.approvals) if (a.kind === 'team' && a.status === 'open') for (const p of a.detail?.add || []) names.add(p.name);
+    return `<datalist id="tMemberNames">${[...names].map(n => `<option value="${esc(n)}">`).join('')}</datalist>`;
+  }
   function cardHtml(a) {
     const d = a.detail || {}, closed = a.status !== 'open';
     const ico = CARD_ICON[a.kind] || icon('shield');
@@ -614,6 +636,12 @@
       return `<div class="approve" id="card-${a.id}">${head('Team proposal', `${(d.add || []).length} members · each works only with the tools you allow`)}
         ${d.reason ? `<div class="body">${esc(d.reason)}</div>` : ''}${rows}${rm}
         <div class="ft"><input data-say placeholder='Or say it: "add a database specialist"' aria-label="Change the team in your words"><button type="button" class="btn" data-addrow>+ Add member</button><button type="button" class="btn" data-reject>Reject</button><button type="button" class="btn primary" data-approve>Start with this team</button></div></div>`;
+    }
+    if (a.kind === 'jobs') {
+      const jobs = d.jobs || [], kick = d.kickoff || [];
+      return `<div class="approve" id="card-${a.id}">${head('Ongoing work and the first run', `${jobs.length} job${jobs.length === 1 ? '' : 's'} · ${kick.length} first-run task${kick.length === 1 ? '' : 's'} · nothing runs until you start the team`)}${memberNames()}
+        ${d.reason ? `<div class="body">${esc(d.reason)}</div>` : ''}${jobs.map(jobRow).join('')}${kick.map(kickRow).join('')}
+        <div class="ft"><input data-note placeholder="Optional: a note for the Leader" aria-label="Note"><button type="button" class="btn" data-reject>Reject</button><button type="button" class="btn primary" data-approve>Approve the work</button></div></div>`;
     }
     if (a.kind === 'records') {
       const types = T.meta?.record_types || ['text'];
@@ -643,7 +671,7 @@
   function groupChips(on) { return (T.meta?.groups || []).map(g => `<button type="button" class="chip" data-g="${g.id}" aria-pressed="${(on || []).includes(g.id)}">${esc(g.label)}</button>`).join(''); }
 
   function bindCard(node, a) {
-    node.querySelectorAll('[data-g]').forEach(b => b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')));
+    node.querySelectorAll('[data-g], [data-trig]').forEach(b => b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')));
     node.querySelectorAll('[data-drop]').forEach(b => b.onclick = () => b.closest('.prow').remove());
     node.querySelectorAll('[data-opt]').forEach(b => b.onclick = () => { node.querySelector(`[data-q="${CSS.escape(b.dataset.opt)}"]`).value = b.textContent; });
     const addfield = node.querySelector('[data-addfield]');
@@ -679,6 +707,15 @@
         instructions: (a.detail.add || [])[Number(r.dataset.i)]?.instructions || '',
         groups: [...r.querySelectorAll('[data-g][aria-pressed="true"]')].map(b => b.dataset.g),
       })).filter(x => x.name);
+      if (a.kind === 'jobs') {
+        body.jobs = [...node.querySelectorAll('.jrow')].map(r => ({
+          ...(a.detail.jobs || [])[Number(r.dataset.i)], title: r.querySelector('.jt').value.trim(), member: r.querySelector('.jm').value.trim(),
+          triggers: [...r.querySelectorAll('[data-trig][aria-pressed="true"]')].map(b => b.dataset.trig), schedule: r.querySelector('.js').value.trim(),
+          max_runs_per_day: Number(r.querySelector('.jc').value) || 24, run_at_start: r.querySelector('.jr').checked,
+          instructions: r.querySelector('.ji').value, output: r.querySelector('.jo').value.trim(),
+        })).filter(j => j.title);
+        body.kickoff = [...node.querySelectorAll('.krow')].map(r => ({ ...(a.detail.kickoff || [])[Number(r.dataset.i)], title: r.querySelector('.kt').value.trim(), assignee: r.querySelector('.ka').value.trim() })).filter(k => k.title);
+      }
       if (a.kind === 'records') {
         body.name = node.querySelector('[data-setname]')?.value.trim() || undefined;
         body.fields = readFields(node);
@@ -714,8 +751,10 @@
     const working = T.ws.members.filter(m => m.live || T.live[m.id]);
     box.className = working.length ? 'live-strip' : '';
     box.innerHTML = working.length ? `<div class="lhead">Working now · ${working.length} of ${T.ws.ws.max_runs} at once</div>` + working.map(m => {
-      const t = T.ws.tasks.find(x => x.assignee_id === m.id && ['in_progress', 'ready'].includes(x.status));
-      return `<div class="lrow"><span class="dot run"></span><b title="${esc(m.name)}">${esc(m.name)}</b><span class="w"><span class="clamp1" title="${esc(t ? `#${t.num} ${t.title}` : '')}">${t ? `#${esc(t.num)} ${esc(t.title)}` : m.is_lead ? 'coordinating' : 'working'}</span>${T.live[m.id] ? `<span class="tool">${esc(T.live[m.id].tool)}</span>` : ''}</span><button type="button" class="sm" data-open-member="${m.id}">Open</button></div>`;
+      const jr = T.ws.runs.find(r => r.member_id === m.id && r.job_id && r.status === 'running'), job = jr && (T.ws.jobs || []).find(j => j.id === jr.job_id);
+      const t = job ? null : T.ws.tasks.find(x => x.assignee_id === m.id && ['in_progress', 'ready'].includes(x.status));
+      const what = job ? `↻ ${job.title}` : t ? `#${t.num} ${t.title}` : m.is_lead ? 'coordinating' : 'working';
+      return `<div class="lrow"><span class="dot run"></span><b title="${esc(m.name)}">${esc(m.name)}</b><span class="w"><span class="clamp1" title="${esc(what)}">${esc(what)}</span>${T.live[m.id] ? `<span class="tool">${esc(T.live[m.id].tool)}</span>` : ''}</span><button type="button" class="sm" data-open-member="${m.id}">Open</button></div>`;
     }).join('') : '';
   }
 
@@ -756,13 +795,15 @@
       ${open.map(a => `<div class="list-row"><span style="color:var(--warn)">●</span><span style="flex:1"><b style="font-weight:500">${esc(a.requested_by)}</b> ${esc(a.summary)}</span><button type="button" class="sm" data-card="${a.id}">Open</button></div>`).join('') || '<div class="list-row muted">Nothing is waiting for you.</div>'}</div>
       <div class="grid2"><div class="panel"><h2>Recent decisions</h2>${T.ws.decisions.filter(d => d.status === 'accepted').slice(0, 6).map(d => `<div style="color:var(--ink-2)">✓ ${esc(d.decision)}</div>`).join('') || '<div class="muted">None yet.</div>'}</div>
       <div class="panel"><h2>Blocked · ${blocked.length}</h2>${blocked.map(t => `<div style="color:var(--ink-2)">#${esc(t.num)} ${esc(t.title)} · ${esc(memberById(t.assignee_id)?.name || 'unassigned')}<br><span class="muted">${esc((t.result || '').slice(0, 160))}</span></div>`).join('') || '<div class="muted">Nothing is blocked.</div>'}</div></div>
+      ${(T.ws.jobs || []).length ? `<div class="panel"><h2>Ongoing work · ${T.ws.jobs.length}</h2>${T.ws.jobs.map(j => `<div style="color:var(--ink-2)">↻ <b style="font-weight:500">${esc(j.title)}</b> · ${esc(j.member || '?')} · ${esc(j.status)}${j.last_at ? ' · last run ' + since(j.last_at) : ' · not run yet'}${j.last_result ? `<br><span class="muted">${esc(j.last_result.slice(0, 200))}</span>` : ''}</div>`).join('')}<div class="rowf" style="margin-top:8px"><button type="button" class="sm" data-go-jobs>Open Jobs</button></div></div>` : ''}
       <div class="panel"><h2>Recent activity</h2>${T.ws.runs.slice(0, 8).map(runLine).join('') || '<div class="muted">No runs yet.</div>'}</div>`;
   }
 
   function runLine(r) {
     const m = memberById(r.member_id), t = r.task_id ? taskById(r.task_id) : null;
     const dot = { running: 'run', waiting: 'wait', done: 'ok', failed: 'bad', queued: '' }[r.status] || '';
-    const what = t ? `#${t.num} ${t.title}` : { chat: 'answered you', notify: 'was briefed', direct: 'talked with you' }[r.kind] || r.kind;
+    const job = r.job_id && (T.ws.jobs || []).find(j => j.id === r.job_id);
+    const what = t ? `#${t.num} ${t.title}` : job ? `↻ ${job.title}` : { chat: 'answered you', notify: 'was briefed', direct: 'talked with you', job: 'ran a job' }[r.kind] || r.kind;
     return `<div class="lrow run${T.sel.run === r.id ? ' on' : ''}" data-run="${r.id}"><span class="dot ${dot}"></span><b title="${esc(m?.name || '?')}">${esc(m?.name || '?')}</b><span class="w"><span class="clamp1" title="${esc(what)}">${esc(what)}</span></span><span class="meta">${esc(r.status)}${r.attempt > 1 ? ' · try ' + r.attempt : ''} · ${r.steps} steps · ${fmtK(Number(r.tokens))} tokens · ${ago(r.started || r.created)}</span></div>`;
   }
 
@@ -787,6 +828,241 @@
         <span class="foot"><span class="clamp1" title="${esc(t ? `#${t.num} ${t.title}` : '')}">${t ? `#${esc(t.num)} ${esc(t.title)}` : 'No task now'}</span><span>${esc(profileLabel(m.profile))}${m.temporary ? ' · temporary' : m.is_lead ? ' · leads' : ''}</span></span></button>`;
     }).join('') + '</div>';
   }
+
+  /* ---------------------------------------------------------------- setup: goal, tools, connectors, schedules, team
+     A new workspace is set up before anything runs. Tools are what the team reaches out to; connectors are how other
+     systems reach the team (a secret address per connector); schedules wake it on their own. Then the Leader
+     proposes the team, its ongoing jobs and the first run, and nothing else runs until the user presses Start. */
+  const STEPS = [['goal', 'Goal'], ['tools', 'Tools'], ['connectors', 'Connectors'], ['schedules', 'Continuous runs'], ['team', 'Team']];
+  const PRESETS = [['*/15 * * * *', 'Every 15 minutes'], ['0 * * * *', 'Every hour'], ['0 9 * * *', 'Every day at 09:00'], ['0 9 * * 1-5', 'Weekdays at 09:00'], ['0 9 * * 1', 'Mondays at 09:00'], ['0 9 1 * *', 'The 1st of each month at 09:00'], ['', 'Custom']];
+  const setupOn = () => !!T.ws && !!T.ws.ws.phase && T.ws.ws.phase !== 'live';
+  const myZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } };
+  const newWiz = () => ({ step: null, inbound: null, shown: {}, guide: {}, open: null, snip: 'curl', keys: null, key: null, flash: {}, copies: [] });
+  T.wiz = newWiz();
+  const editing = () => { const a = document.activeElement; return !!a && $('tCol').contains(a) && a.matches('input, textarea, select'); };
+  const reloadSetup = async () => { document.activeElement?.blur?.(); await loadView(); };
+  const copyBtn = (text, label = 'Copy') => { T.wiz.copies.push(text); return `<button type="button" class="sm" data-su-copy="${T.wiz.copies.length - 1}">${label}</button>`; };
+  const when = (ts) => ts ? new Date(ts * 1000).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '–';
+  const hooks = () => (T.ws.triggers || []).filter(t => t.kind === 'webhook');
+  const schedules = () => (T.ws.triggers || []).filter(t => t.kind === 'schedule');
+  const pretty = (s) => { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s || ''; } };
+  const since = (ts) => { const a = ago(ts); return a === 'now' ? 'just now' : a + ' ago'; };
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+  function paintSetup() {
+    const col = $('tCol'), w = T.ws.ws;
+    if (!T.wiz.step) T.wiz.step = w.phase === 'proposing' ? 'team' : 'tools';
+    // a form being filled in, or the tools panel (it draws itself), is not redrawn under the user's hands
+    if (col.querySelector('.su') && (editing() || (T.wiz.step === 'tools' && $('tlBody')))) { paintSamples(); return; }
+    T.wiz.copies = [];
+    const at = STEPS.findIndex(s => s[0] === T.wiz.step), next = STEPS[at + 1], prev = STEPS[at - 1];
+    const body = { goal: goalStep, tools: toolsStep, connectors: connectorsStep, schedules: schedulesStep, team: teamStep }[T.wiz.step]();
+    col.innerHTML = `<div class="su"><ol class="su-steps">${STEPS.map(([k, l], i) => `<li><button type="button" class="su-step${i < at ? ' done' : i === at ? ' now' : ''}" data-su-step="${k}"><i>${i < at ? '✓' : i + 1}</i>${l}</button></li>`).join('')}</ol>
+      <div class="su-body">${body}</div>
+      <div class="su-nav">${prev ? `<button type="button" class="btn" data-su-step="${prev[0]}">Back</button>` : ''}<span style="flex:1"></span>${next ? `<button type="button" class="btn primary" data-su-step="${next[0]}">${T.wiz.step === 'tools' && !Number(T.ws.connected) ? 'Skip: no outside tools' : 'Next: ' + next[1]}</button>` : ''}</div></div>`;
+    if (T.wiz.step === 'tools') loadToolsHere();
+    if (T.wiz.step === 'team') col.querySelectorAll('.approve[id^="card-"]').forEach(n => { const a = T.ws.approvals.find(x => x.id === Number(n.id.slice(5))); if (a) bindCard(n, a); });
+    if (T.wiz.step === 'connectors' && T.wiz.keys === null) loadKeys();
+  }
+  async function loadToolsHere() {
+    try { T.tools = await tapi(`/workspaces/${T.id}/tools`); } catch (e) { const b = $('tlBody'); if (b) b.textContent = e.message; return; }
+    const body = $('tlBody'); if (!body) return;
+    if (!body.dataset.bound) {
+      body.dataset.bound = '1';
+      body.addEventListener('click', toolsClick); body.addEventListener('change', toolsChange); body.addEventListener('submit', toolsSubmit);
+    }
+    paintTools();
+  }
+  async function loadKeys() {
+    try { T.wiz.keys = await tapi(`/workspaces/${T.id}/keys`); } catch { T.wiz.keys = []; }
+    const n = $('suKeys'); if (n) n.outerHTML = keysHtml();
+  }
+  function paintSamples() {  // a connector's last event, as it arrives, without redrawing the form being filled in
+    for (const t of hooks()) { const n = document.querySelector(`[data-su-sample="${t.id}"]`); if (n) n.outerHTML = sampleHtml(t); }
+  }
+
+  function goalStep() {
+    return `<div class="panel"><h2>Goal</h2><p style="margin:0;white-space:pre-wrap;color:var(--ink-2)">${esc(T.ws.ws.goal)}</p></div>
+      <p class="muted">The Leader names the workspace from the goal and proposes the team from everything you set up in these steps. The work does not have to finish: a team can watch, research and react for as long as you keep it running. Nothing runs until you press <b>Start the team</b> in the last step.</p>`;
+  }
+  function toolsStep() {
+    return `<p class="muted">What the team reaches out to: MCP servers, web APIs and tool packs. Members get only the tools their role allows. You can skip this and add tools at any time.</p><div class="tl-body" id="tlBody"><div class="muted">Loading tools…</div></div>`;
+  }
+
+  /* connectors: other systems call the team */
+  function connectorsStep() {
+    const yes = T.wiz.inbound ?? (hooks().length ? true : null);
+    return `<div class="panel"><h2>Will other systems call this workspace?</h2>
+      <p class="muted" style="margin:0 0 8px">For example your shop when an order is placed, a form when it is sent, your CRM when a deal moves, your own app when a user does something. Each connector gets a secret address. The other system sends its events there, and only the members whose jobs the connector is bound to wake up.</p>
+      <div class="rowf"><button type="button" class="chip" data-su-inbound="no" aria-pressed="${yes === false}">No, not now</button><button type="button" class="chip" data-su-inbound="yes" aria-pressed="${yes === true}">Yes, add a connector</button></div></div>
+      ${yes ? connectorsHtml() + keysHtml() : yes === false ? '<p class="muted">Fine: you can add connectors later in the Jobs tab.</p>' : ''}`;
+  }
+  function connectorsHtml() {
+    return `<section class="tl-sec"><h4>Connectors</h4>${hooks().map(hookItem).join('') || '<div class="muted tl-none">None yet.</div>'}
+      <details class="tl-add"${hooks().length ? '' : ' open'}><summary>Add a connector</summary><form class="tl-form" data-su-form="hook">
+        <div class="grid2"><label class="fld"><span>Name</span><input class="t-in" name="name" required maxlength="60" placeholder="e.g. Shop orders"></label>
+        <label class="fld"><span>What an event means</span><input class="t-in" name="description" maxlength="600" placeholder="e.g. A new order was placed in the shop"></label></div>
+        <label class="sw"><input type="checkbox" name="signed" checked> Signed: the other system signs each request with a secret, so forged events are refused (most webhook senders support it)</label>
+        <div class="acts"><button class="btn primary" type="submit">Make the address</button></div></form></details></section>`;
+  }
+  function hookItem(t) {
+    const shown = T.wiz.shown[t.id], open = T.wiz.open === t.id, g = T.wiz.guide[t.id], flash = T.wiz.flash[t.id];
+    return `<div class="tl-item" data-su-tid="${t.id}"><div class="line"><span class="k"><b>${esc(t.name)}</b>${t.signed ? ' <span class="chip">signed</span>' : ''}${t.enabled ? '' : ' <span class="chip">off</span>'}<br><small class="muted">${esc(t.description || 'No description')} · address ${esc(t.token_prefix || '')}…${t.last_fired ? ' · last event ' + since(t.last_fired) : ''}</small></span></div>
+      <div class="rowf"><label class="sw"><input type="checkbox" data-su-on="${t.id}"${t.enabled ? ' checked' : ''}> on</label><button type="button" class="sm" data-su-guide="${t.id}">${open ? 'Hide setup' : 'How to connect'}</button><button type="button" class="sm" data-su-test="${t.id}">Send a test event</button><button type="button" class="sm" data-su-rotate="${t.id}">New address</button><button type="button" class="sm" data-su-del="${t.id}">Remove</button></div>
+      ${shown ? `<div class="su-shown"><b>Copy these now.</b> ${shown.signing_secret ? 'The signing secret is not shown again.' : ''}<div class="su-kv"><span>Address</span><code>${esc(shown.url)}</code>${copyBtn(shown.url)}</div>${shown.signing_secret ? `<div class="su-kv"><span>Signing secret</span><code>${esc(shown.signing_secret)}</code>${copyBtn(shown.signing_secret)}</div>` : ''}</div>` : ''}
+      ${flash ? `<div class="muted" style="font-size:12.5px">${esc(flash)}</div>` : ''}
+      ${open ? (g ? guideHtml(g) : '<div class="muted">Loading the guide…</div>') : ''}
+      ${sampleHtml(t)}</div>`;
+  }
+  function sampleHtml(t) {
+    return `<div data-su-sample="${t.id}" class="su-sample"><span class="muted">${t.sample ? `Last received${t.last_fired ? ' · ' + since(t.last_fired) : ''} · the Leader reads this to plan` : 'Nothing received yet. Send a test event, or one from the other system.'}</span>${t.sample ? `<pre class="su-pre">${esc(pretty(t.sample))}</pre>` : ''}</div>`;
+  }
+  function guideHtml(g) {
+    const snip = g.snippets[T.wiz.snip] ? T.wiz.snip : 'curl';
+    return `<div class="su-guide"><b>What to do in the other system</b><ol>${g.steps.map(s => `<li>${esc(s)}</li>`).join('')}</ol>
+      <div class="su-kv"><span>Address</span><code>${esc(g.url)}</code>${g.url_known ? copyBtn(g.url) : ''}</div>
+      <div class="su-kv"><span>Method</span><code>POST</code></div>
+      ${Object.entries(g.headers).map(([k, v]) => `<div class="su-kv"><span>${esc(k)}</span><code>${esc(v)}</code></div>`).join('')}
+      <div class="rowf" style="margin-top:8px">${Object.keys(g.snippets).map(k => `<button type="button" class="chip" data-su-snip="${k}" aria-pressed="${k === snip}">${{ curl: 'curl', javascript: 'JavaScript', python: 'Python' }[k] || k}</button>`).join('')}<span style="flex:1"></span>${copyBtn(g.snippets[snip], 'Copy code')}</div>
+      <pre class="su-pre">${esc(g.snippets[snip])}</pre>
+      <details><summary class="muted">What the answers mean</summary>${Object.entries(g.responses).map(([k, v]) => `<div class="su-kv"><span>${esc(k)}</span><span>${esc(v)}</span></div>`).join('')}</details>
+      <details><summary class="muted">Or call it over REST or MCP with a workspace key</summary><div class="muted" style="font-size:12.5px">REST: POST <code>${esc(g.rest.url)}</code> with <code>Authorization: Bearer atw_…</code> and a body <code>{"payload": …, "dedupe": "evt_123"}</code>. MCP: the server <code>${esc(g.mcp.url)}</code>, tool <code>fire_trigger</code>. Make a workspace key below.</div></details></div>`;
+  }
+  function keysHtml() {
+    const keys = T.wiz.keys;
+    return `<section class="tl-sec" id="suKeys"><h4>Workspace keys</h4><p class="muted">For your own code, or an agent, that fires connectors over REST or MCP instead of the secret address. A key works only for this workspace: it can fire its connectors and read its records and artifacts, nothing else.</p>
+      ${T.wiz.key ? `<div class="su-shown"><b>Copy the key now; it is not shown again.</b><div class="su-kv"><span>${esc(T.wiz.key.name || 'Key')}</span><code>${esc(T.wiz.key.key)}</code>${copyBtn(T.wiz.key.key)}</div></div>` : ''}
+      ${keys === null ? '<div class="muted">Loading…</div>' : keys.filter(k => !k.revoked_at).map(k => `<div class="tl-item"><div class="line"><span class="k"><b>${esc(k.name || 'Key')}</b><br><small class="muted">${esc(k.prefix)}… · made ${since(k.created)}${k.last_used ? ' · used ' + since(k.last_used) : ' · not used yet'}</small></span><button type="button" class="sm" data-su-revoke="${k.id}">Revoke</button></div></div>`).join('') || '<div class="muted tl-none">None yet.</div>'}
+      <form class="tl-form rowf" data-su-form="key"><input class="t-in" name="name" maxlength="60" placeholder="What uses it, e.g. Shop backend" style="flex:1"><button class="btn" type="submit">Make a key</button></form></section>`;
+  }
+
+  /* schedules: the team wakes on its own */
+  function schedulesStep() {
+    return `<p class="muted">Continuous runs need no message from you. A schedule wakes the members whose ongoing jobs it is bound to: for example to check the news every morning, or to reconcile orders every hour. The Leader binds schedules and connectors to jobs in its proposal. None is fine too: then members run on events and tasks only.</p>${schedulesHtml()}`;
+  }
+  function schedulesHtml() {
+    return `<section class="tl-sec"><h4>Schedules</h4>${schedules().map(t => `<div class="tl-item" data-su-tid="${t.id}"><div class="line"><span class="k"><b>${esc(t.name)}</b>${t.enabled ? '' : ' <span class="chip">off</span>'}<br><small class="muted"><code>${esc(t.cron)}</code> · ${esc(t.tz)}${t.enabled && t.next_at ? ' · next ' + esc(when(t.next_at)) : ''}${t.last_fired ? ' · last ' + since(t.last_fired) : ''}${t.description ? ' · ' + esc(t.description) : ''}</small></span>
+        <label class="sw"><input type="checkbox" data-su-on="${t.id}"${t.enabled ? ' checked' : ''}> on</label><button type="button" class="sm" data-su-del="${t.id}">Remove</button></div></div>`).join('') || '<div class="muted tl-none">None yet.</div>'}
+      <details class="tl-add"${schedules().length ? '' : ' open'}><summary>Add a schedule</summary><form class="tl-form" data-su-form="schedule">
+        <div class="grid2"><label class="fld"><span>Name</span><input class="t-in" name="name" required maxlength="60" placeholder="e.g. Morning check"></label>
+        <label class="fld"><span>When</span><select class="t-in" name="preset">${PRESETS.map(([c, l]) => `<option value="${c}"${c === '0 9 * * 1-5' ? ' selected' : ''}>${l}</option>`).join('')}</select></label></div>
+        <div class="grid2"><label class="fld"><span>Cron line (minute hour day month weekday)</span><input class="t-in" name="cron" value="0 9 * * 1-5" spellcheck="false" required></label>
+        <label class="fld"><span>Time zone</span><input class="t-in" name="tz" value="${esc(myZone())}" spellcheck="false" required></label></div>
+        <label class="fld"><span>What it is for (optional)</span><input class="t-in" name="description" maxlength="600" placeholder="e.g. Before the team's day starts"></label>
+        <div class="muted" data-su-preview style="font-size:12.5px">At most every 5 minutes.</div>
+        <div class="acts"><button class="btn primary" type="submit">Add the schedule</button></div></form></details></section>`;
+  }
+  const previewSchedule = debounce(async (form) => {
+    const out = form.querySelector('[data-su-preview]'); if (!out) return;
+    try { const p = await tapi(`/schedule-preview?cron=${encodeURIComponent(form.cron.value)}&tz=${encodeURIComponent(form.tz.value)}`); out.textContent = 'Next: ' + p.next.map(x => x.local).join(' · ') + ` (${p.tz})`; out.style.color = ''; }
+    catch (e) { out.textContent = e.message; out.style.color = 'var(--bad)'; }
+  }, 400);
+
+  /* team: the Leader's proposal, then Start */
+  function teamStep() {
+    const w = T.ws.ws, lead = T.ws.members.find(m => m.is_lead), crew = T.ws.members.filter(m => !m.is_lead && !m.removed_at);
+    const cards = T.ws.approvals.filter(a => ['team', 'jobs'].includes(a.kind)).sort((x, y) => x.id - y.id);
+    const open = cards.filter(a => a.status === 'open'), drafting = !!lead && (lead.live || ['queued', 'running'].includes(lead.run_status));
+    const said = T.ws.messages.filter(m => m.kind === 'leader').slice(-2);
+    const tasks = T.ws.tasks.filter(t => !['done', 'cancelled'].includes(t.status)), jobs = T.ws.jobs || [];
+    const canStart = !open.length && crew.length > 0 && w.phase === 'proposing';
+    if (w.phase === 'setup') return `<div class="panel"><h2>Ready for the Leader</h2><p class="muted" style="margin:0 0 10px">The Leader reads the goal and what you set up (${plural(Number(T.ws.connected) || 0, 'tool source')}, ${plural(hooks().length, 'connector')}, ${plural(schedules().length, 'schedule')}). It proposes the team: who does what, which ongoing jobs each member holds and what wakes them, and the first run. If that fits the goal, the first run may only check that the tools and connectors work. You approve or edit each card. Nothing else runs until you press Start.</p>
+      <button type="button" class="btn primary" data-su-propose>Ask the Leader for a team</button></div>`;
+    const head = open.length ? 'Review the proposal' : drafting ? 'The Leader is drafting…' : crew.length ? 'Ready to start' : 'Waiting for the Leader';
+    const sub = open.length ? 'Edit anything on the cards, then approve them. Approving starts nothing yet.' : drafting ? 'It reads the goal, the tools, the connectors and the schedules. Its cards appear here.' : crew.length ? 'Everything is approved. Start the team when you are ready.' : 'No team yet: ask again, or tell the Leader what you want in the conversation.';
+    return `<div class="panel"><h2>${head}</h2><p class="muted" style="margin:0">${sub}</p>${said.map(m => `<div class="prose su-said">${md(m.body)}</div>`).join('')}</div>
+      <div class="rv-list">${cards.map(cardHtml).join('')}</div>
+      ${crew.length ? `<div class="panel"><h2>Team · ${crew.length + 1}</h2>${[lead, ...crew].filter(Boolean).map(m => `<div style="color:var(--ink-2)"><b style="font-weight:500">${esc(m.name)}</b> · ${esc(m.role)}</div>`).join('')}</div>` : ''}
+      ${jobs.length || tasks.length ? `<div class="panel"><h2>When you press Start</h2>${tasks.map(t => `<div style="color:var(--ink-2)">▸ First run: #${esc(t.num)} ${esc(t.title)} · ${esc(memberById(t.assignee_id)?.name || 'the Leader assigns it')}</div>`).join('')}${jobs.map(j => `<div style="color:var(--ink-2)">↻ ${esc(j.title)} · ${esc(j.member || '?')} · wakes on ${esc(jobWakes(j))}${j.run_at_start ? ' · runs once at the start' : ''}</div>`).join('')}</div>` : ''}
+      <div class="su-start"><button type="button" class="btn" data-su-propose>Ask again</button><button type="button" class="btn" data-su-chat>Talk to the Leader</button><span style="flex:1"></span>
+        <span class="muted" style="font-size:12.5px">${canStart ? '' : open.length ? 'Answer the open cards first.' : 'Needs at least one member.'}</span><button type="button" class="btn primary" data-su-start${canStart ? '' : ' disabled'}>Start the team</button></div>`;
+  }
+  function jobWakes(j) {
+    const names = (j.trigger_ids || []).map(id => (T.ws.triggers || []).find(t => t.id === id)?.name).filter(Boolean);
+    return names.join(', ') || (j.run_at_start ? 'the start only' : 'nothing yet');
+  }
+
+  /* the Jobs tab: ongoing work, what wakes it, what arrived */
+  function jobsHtml() {
+    T.wiz.copies = [];
+    const jobs = T.ws.jobs || [], events = T.ws.events || [];
+    if (T.wiz.keys === null) setTimeout(loadKeys);
+    const jobItem = (j) => `<div class="tl-item"><div class="line"><span class="k"><b>${esc(j.title)}</b> <span class="chip">${esc(j.status)}</span><br><small class="muted">${esc(j.member || '?')} · wakes on ${esc(jobWakes(j))} · ${j.runs_day === new Date().toISOString().slice(0, 10) ? j.runs_today || 0 : 0} of ${j.max_runs_per_day} runs today${j.last_at ? ' · last run ' + since(j.last_at) : ''}${j.output ? ' · results: ' + esc(j.output) : ''}</small></span>
+        <button type="button" class="sm" data-su-runjob="${j.id}"${j.status === 'active' ? '' : ' disabled'}>Run now</button>${j.status === 'paused' ? `<button type="button" class="sm" data-su-jobstatus="${j.id}" data-v="active">Resume</button>` : j.status === 'active' ? `<button type="button" class="sm" data-su-jobstatus="${j.id}" data-v="paused">Pause</button>` : ''}<button type="button" class="sm" data-su-deljob="${j.id}">Remove</button></div>
+        ${j.last_result ? `<div class="prose" style="font-size:13px">${md(j.last_result)}</div>` : ''}
+        <details><summary class="muted">Instructions${j.memory ? ' and the member\'s notes' : ''}</summary><div style="white-space:pre-wrap;font-size:13px">${esc(j.instructions || 'None')}</div>${j.memory ? `<div class="muted" style="margin-top:6px;font-size:12px">Notes kept between runs</div><div style="white-space:pre-wrap;font-size:13px">${esc(j.memory)}</div>` : ''}</details></div>`;
+    const eventItem = (e) => {
+      const t = (T.ws.triggers || []).find(x => x.id === e.trigger_id);
+      return `<div class="tl-item"><div class="line"><span class="k"><b>${esc(t?.name || 'Removed')}</b> <span class="chip">${esc(e.status)}</span><br><small class="muted">${esc(e.source)} · ${since(e.received)}${(e.routed || []).filter(r => r.run).map(r => ` · <button type="button" class="linkish" data-run="${r.run}">${esc(r.title || 'run')} #${r.run}</button>${r.how === 'merged' ? ' (joined a queued run)' : ''}`).join('')}</small></span></div>${e.payload ? `<details><summary class="muted">Payload</summary><pre class="su-pre">${esc(pretty(e.payload))}</pre></details>` : ''}</div>`;
+    };
+    return `<div class="muted" style="font-size:12.5px">Ongoing jobs run when their connectors or schedules fire, with no message from you. Each run is the member's own conversation, and you hear of notable reports. Ask the Leader to add or change a job.</div>
+      <section class="tl-sec"><h4>Ongoing jobs · ${jobs.length}</h4>${jobs.map(jobItem).join('') || '<div class="muted tl-none">No ongoing jobs. Ask the Leader for one, for example: "watch the shop\'s orders for fraud and flag anything odd".</div>'}</section>
+      ${connectorsHtml()}${schedulesHtml()}${keysHtml()}
+      <section class="tl-sec"><h4>Latest events · ${events.length}</h4>${events.map(eventItem).join('') || '<div class="muted tl-none">Nothing has arrived yet.</div>'}</section>`;
+  }
+
+  async function setupClick(e) {
+    const t = e.target, call = (path, opts) => tapi(`/workspaces/${T.id}` + path, opts);
+    const cp = t.closest('[data-su-copy]');
+    if (cp) { try { await navigator.clipboard.writeText(T.wiz.copies[Number(cp.dataset.suCopy)]); const was = cp.textContent; cp.textContent = 'Copied'; setTimeout(() => { cp.textContent = was; }, 1200); } catch { alert('Copy failed: select the text and copy it.'); } return; }
+    const st = t.closest('[data-su-step]'); if (st) { T.wiz.step = st.dataset.suStep; $('tCol').innerHTML = ''; paintSetup(); $('tScroll').scrollTop = 0; return; }
+    const ib = t.closest('[data-su-inbound]'); if (ib) { T.wiz.inbound = ib.dataset.suInbound === 'yes'; redraw(); return; }
+    const sn = t.closest('[data-su-snip]'); if (sn) { T.wiz.snip = sn.dataset.suSnip; redraw(); return; }
+    try {
+      const gd = t.closest('[data-su-guide]');
+      if (gd) { const id = Number(gd.dataset.suGuide); T.wiz.open = T.wiz.open === id ? null : id; redraw(); if (T.wiz.open === id) { T.wiz.guide[id] = await call(`/triggers/${id}/guide`); redraw(); } return; }
+      const ts = t.closest('[data-su-test]');
+      if (ts) { const r = await call(`/triggers/${ts.dataset.suTest}/test`, { method: 'POST', body: JSON.stringify({}) }); T.wiz.flash[ts.dataset.suTest] = `Test event${r.event_id ? ' #' + r.event_id : ''} received. A test event is only shown here, never run.`; return reloadSetup(); }
+      const ro = t.closest('[data-su-rotate]');
+      if (ro) { if (!confirm('Make a new secret address? The old one stops working at once, so update the other system.')) return; const id = ro.dataset.suRotate, r = await call(`/triggers/${id}/rotate`, { method: 'POST' }); T.wiz.shown[id] = { url: r.url }; delete T.wiz.guide[id]; T.wiz.open = null; return reloadSetup(); }
+      const dl = t.closest('[data-su-del]');
+      if (dl) { if (!confirm('Remove it? Jobs bound to it no longer wake on it, and a connector\'s address stops working.')) return; await call(`/triggers/${dl.dataset.suDel}`, { method: 'DELETE' }); return reloadSetup(); }
+      const rv = t.closest('[data-su-revoke]');
+      if (rv) { if (!confirm('Revoke this key? Anything using it is refused from now on.')) return; await call(`/keys/${rv.dataset.suRevoke}`, { method: 'DELETE' }); T.wiz.key = null; return loadKeys(); }
+      const rj = t.closest('[data-su-runjob]'); if (rj) { const r = await call(`/jobs/${rj.dataset.suRunjob}/run`, { method: 'POST' }); rj.textContent = r?.how === 'merged' ? 'Already queued' : r?.how === 'skipped' ? 'Over today\'s cap' : 'Queued'; return; }
+      const js = t.closest('[data-su-jobstatus]'); if (js) { await call(`/jobs/${js.dataset.suJobstatus}`, { method: 'PATCH', body: JSON.stringify({ status: js.dataset.v }) }); return reloadSetup(); }
+      const dj = t.closest('[data-su-deljob]'); if (dj) { if (!confirm('Remove this job? Its member stops doing it. Its runs stay in the history.')) return; await call(`/jobs/${dj.dataset.suDeljob}`, { method: 'DELETE' }); return reloadSetup(); }
+      if (t.closest('[data-su-propose]')) { await call('/propose', { method: 'POST' }); T.wiz.step = 'team'; return reloadSetup(); }
+      if (t.closest('[data-su-chat]')) { T.tab = 'conversation'; T.msgNodes = new Map(); paint(); $('tScroll').scrollTop = $('tScroll').scrollHeight; return; }
+      if (t.closest('[data-su-start]')) {
+        if (!confirm('Start the team? The first run starts now, ongoing jobs become active, and members run on their connectors and schedules from here on. This uses model tokens.')) return;
+        await call('/start', { method: 'POST' }); T.tab = 'conversation'; T.msgNodes = new Map(); await reloadSetup(); loadList(); return;
+      }
+    } catch (err) { alert(err.message); }
+  }
+  function redraw() { if (T.tab === 'setup') { $('tCol').innerHTML = ''; paintSetup(); } else paintTab(); }
+  async function setupChange(e) {
+    const t = e.target;
+    if (t.dataset.suOn) { try { await patch(`/workspaces/${T.id}/triggers/${t.dataset.suOn}`, { enabled: t.checked }); } catch (err) { alert(err.message); } return reloadSetup(); }
+    const f = t.closest('[data-su-form="schedule"]');
+    if (f && t.name === 'preset') { if (t.value) f.cron.value = t.value; else f.cron.focus(); previewSchedule(f); }
+  }
+  function setupInput(e) { const f = e.target.closest('[data-su-form="schedule"]'); if (f && (e.target.name === 'cron' || e.target.name === 'tz')) previewSchedule(f); }
+  async function setupSubmit(e) {
+    const f = e.target.closest('[data-su-form]'); if (!f) return;
+    e.preventDefault();
+    const btn = f.querySelector('[type=submit]'); btn.disabled = true;
+    try {
+      if (f.dataset.suForm === 'key') { T.wiz.key = await post(`/workspaces/${T.id}/keys`, { name: f.name.value.trim() }); document.activeElement?.blur?.(); return loadKeys(); }
+      const kind = f.dataset.suForm === 'hook' ? 'webhook' : 'schedule';
+      const body = { kind, name: f.name.value.trim(), description: f.description.value.trim() };
+      if (kind === 'webhook') body.signed = f.signed.checked; else Object.assign(body, { cron: f.cron.value.trim(), tz: f.tz.value.trim() });
+      const r = await post(`/workspaces/${T.id}/triggers`, body);
+      if (kind === 'webhook') {
+        const id = r.trigger.id;
+        T.wiz.shown[id] = { url: r.url, signing_secret: r.signing_secret }; T.wiz.open = id;
+        T.wiz.guide[id] = await tapi(`/workspaces/${T.id}/triggers/${id}/guide`).catch(() => null);
+        if (!T.wiz.guide[id]) T.wiz.open = null;
+      }
+      await reloadSetup();
+    } catch (err) { alert(err.message); btn.disabled = false; }
+  }
+  const SU_ACTS = '[data-su-copy], [data-su-step], [data-su-inbound], [data-su-snip], [data-su-guide], [data-su-test], [data-su-rotate], [data-su-del], [data-su-revoke], [data-su-runjob], [data-su-jobstatus], [data-su-deljob], [data-su-propose], [data-su-chat], [data-su-start]';
+  const suTab = () => T.tab === 'setup' || T.tab === 'jobs';
+  $('tCol').addEventListener('click', (e) => { if (suTab() && e.target.closest(SU_ACTS)) setupClick(e); });
+  $('tCol').addEventListener('change', (e) => { if (suTab() && !e.target.closest('#tlBody')) setupChange(e); });
+  $('tCol').addEventListener('input', (e) => { if (suTab()) setupInput(e); });
+  $('tCol').addEventListener('submit', (e) => { if (suTab() && e.target.closest('[data-su-form]')) setupSubmit(e); });
 
   /* ---------------------------------------------------------------- popups */
   function modal(title, inner, bind) {
@@ -832,7 +1108,7 @@
     body.addEventListener('change', toolsChange);
     body.addEventListener('submit', toolsSubmit);
   }
-  async function reloadTools() { T.tools = await tapi(`/workspaces/${T.id}/tools`); paintTools(); loadView(); }
+  async function reloadTools() { T.tools = await tapi(`/workspaces/${T.id}/tools`); paintTools(); loadView(); }  // in the setup step the panel stays (paintSetup leaves it)
 
   function paintTools(edit) {
     const d = T.tools, body = $('tlBody'); if (!body) return;
@@ -862,8 +1138,8 @@
         ${editing ? apiForm(editing) : '<div class="acts"><button class="btn" type="button" data-api-new>Add an API</button></div>'}</section>
       <section class="tl-sec"><h4>Tool packs</h4><p class="muted">Python tools the administrator installed on the server (the tool_packs folder), for what an API or MCP server cannot do. Each starts off in every workspace.</p>
         ${d.packs.map(p => `<div class="tl-item"><div class="line"><span class="k"><b>${esc(p.name)}</b><br><small class="muted">${p.error ? 'Failed to load: ' + esc(p.error) : esc(p.tools.join(', ') || 'no tools')}</small></span>${p.error ? '' : `<label class="sw"><input type="checkbox" data-pack="${esc(p.name)}"${p.enabled ? ' checked' : ''}> on</label>`}</div></div>`).join('') || '<div class="muted tl-none">None installed.</div>'}</section>
-      <div class="mf"><button type="button" class="btn" data-close-tools>Done</button></div>`;
-    body.querySelector('[data-close-tools]').onclick = closeModal;
+      ${body.closest('#tModal') ? '<div class="mf"><button type="button" class="btn" data-close-tools>Done</button></div>' : ''}`;
+    const done = body.querySelector('[data-close-tools]'); if (done) done.onclick = closeModal;
     if (editing) body.querySelector('[data-form="api"] [name=name]')?.focus();
   }
 
@@ -1262,6 +1538,7 @@
     if (t.closest('[data-startadd]')) return addMemberPopup();
     if (t.closest('[data-newtask]')) return newTaskPopup();
     if (t.closest('[data-go-review]')) { T.tab = 'review'; paint(); $('tScroll').scrollTop = 0; return; }
+    if (t.closest('[data-go-jobs]')) { T.tab = 'jobs'; paint(); $('tScroll').scrollTop = 0; return; }
   });
   const recSearch = debounce(() => { T.recPage = null; loadRecords(); }, 400);
   $('tCol').addEventListener('input', (e) => { const s = e.target.closest('[data-recsearch]'); if (s) { T.recSearch = s.value.trim(); recSearch(); } });
@@ -1302,6 +1579,8 @@
       if (open.length) parts.push(box(`Waiting for you · ${open.length}`, open.map(a => `<div class="chg"><span class="tx"><b>${esc(a.requested_by)}</b><span class="clamp3" title="${esc(a.summary)}">${esc(a.summary)}</span></span><button type="button" class="sm" data-card="${a.id}">Open</button></div>`).join('')));
       const nTools = Number(T.ws.connected || 0);
       parts.push(box('Tools', `<div class="muted" style="font-size:13px">${nTools ? `${nTools} connected here` : 'Built-in tools only'}. Add MCP servers and APIs for this workspace, or turn on a tool pack.</div><div class="rowf" style="margin-top:8px"><button type="button" class="undo-btn" data-tools>${icon('plus')}Manage tools</button></div>`));
+      const nHooks = (T.ws.triggers || []).filter(t => t.kind === 'webhook').length, nSched = (T.ws.triggers || []).length - nHooks;
+      parts.push(box('Connectors and schedules', `<div class="muted" style="font-size:13px">${nHooks || nSched ? `${nHooks} connector${nHooks === 1 ? '' : 's'}, ${nSched} schedule${nSched === 1 ? '' : 's'}` : 'None'}. Other systems call the team through connectors; schedules wake it on their own.</div><div class="rowf" style="margin-top:8px"><button type="button" class="undo-btn" data-go-jobs>Open Jobs</button></div>`));
       const RULES = [['ask', 'Ask me'], ['allow', 'Allow'], ['block', 'Block']];
       const ruleSel = (tool, value, withDefault) => `<select class="t-in" style="width:auto;margin-left:auto" data-rule="${esc(tool)}" aria-label="Rule">${withDefault ? `<option value=""${value === '' ? ' selected' : ''}>Default</option>` : ''}${RULES.map(([v, l]) => `<option value="${v}"${v === value ? ' selected' : ''}>${l}</option>`).join('')}</select>`;
       const acts = T.ws.acts || [];
@@ -1400,6 +1679,7 @@
     const ts = t.closest('[data-tstatus]'); if (ts) { await patch(`/workspaces/${T.id}/tasks/${T.sel.task}`, { status: ts.dataset.tstatus }).catch(err => alert(err.message)); await loadView(); return; }
     const cr = t.closest('[data-cancelrun]'); if (cr) { await post(`/workspaces/${T.id}/runs/${cr.dataset.cancelrun}/cancel`); await loadView(); return; }
     if (t.closest('[data-tools]')) { toolsDialog(); return; }
+    if (t.closest('[data-go-jobs]')) { T.tab = setupOn() ? 'setup' : 'jobs'; if (setupOn()) T.wiz.step = 'connectors'; paint(); $('tScroll').scrollTop = 0; return; }
     if (t.closest('[data-pause]')) {
       const stop = !T.ws.ws.paused;
       if (stop && !confirm('Stop all work in this workspace now? Every running member stops; nothing starts until you press Start again.')) return;

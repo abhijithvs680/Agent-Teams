@@ -34,6 +34,7 @@ Other apps read them through this app's REST API or its own MCP server.
 | `app/engine/models.py` | model profiles; `openai:` models run on the OpenAI-compatible provider |
 | `app/engine/runner.py` | threads, SSE streams, attachments |
 | `app/teams/` | workspaces and store, the run queue (`runs.py`, leases with SKIP LOCKED), the API (`api.py`, including `decide_card`, `new_workspace`, `set_rule`, `act_tools`), Leader guidance (`context.py`), team tools, claims, WhatsApp (`remote.py`, `waview.py`) |
+| `app/teams/triggers.py` | connectors (webhooks at `/hooks/{token}`, HMAC, dedupe, rate limit, the connector guide), schedules (croniter, a scheduler loop claiming due rows with SKIP LOCKED), ongoing jobs, plans from the jobs card, workspace keys `atw_…` |
 | `app/records.py` | record sets: REST, agent tools, history, CSV |
 | `app/mcp_server.py` | this app as an MCP server at `POST /mcp`, Bearer API key |
 | `app/tools/` | tool registry (groups read/research/report/act/subagents, plus coordinate/always); web research with an SSRF guard; MCP client (mcp SDK 2.x, with 1.x fallbacks; servers belong to a workspace); API packs (`api_packs.py`: a workspace's REST endpoints as tools, set up on the page); tool packs (`tool_packs/*.py`, turned on per workspace) |
@@ -58,6 +59,19 @@ Other apps read them through this app's REST API or its own MCP server.
 - **Model:** Salient 2.0 (`openai:salient-2.0` on `OPENAI_COMPAT_BASE_URL`) is the default for everything: Leader,
   members, subagents, titles. Gemini is a fallback only when the OpenAI-compatible provider is not set up.
 - Every run acts as the workspace owner; no page needs to be open.
+- **A workspace's phase** is held in `team_workspaces.phase`:
+  - `setup`: nothing runs.
+  - `proposing`: only the Leader runs (the gate is in `runs.CLAIM`).
+  - `live`: everything runs.
+  - Workspaces from before this change are `live`.
+- **Start:** `api.start_team` is refused while a team or jobs card is open, or while the team is only the Leader.
+- **WhatsApp:** `new:` skips setup and asks the Leader straight away; `start team` starts the team.
+- **Job runs** are `team_runs.kind='job'`:
+  - A burst of events merges into the job's queued run, and the daily cap skips the rest.
+  - The member ends each run with `job_report`.
+  - The Leader is told only of notable reports and failures, so ongoing work does not spend Leader tokens.
+- **Connector payloads** are outside data. They reach the member under the `UNTRUSTED` label, never as
+  instructions.
 
 ## Testing
 

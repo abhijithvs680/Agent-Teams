@@ -4,9 +4,16 @@ sign-up of the owner, a workspace whose Leader proposes a record set on a card, 
 saves rows and asks to run a tool that acts outside the app, the user approves that step, the action is logged,
 and another app reads the rows over REST and MCP with an API key. Also: a cross-site write is refused, an API key
 cannot make more keys, a second user cannot see the first user's workspace.
+
+Then the setup flow: a workspace set up with a connector and a schedule runs nothing until the Leader is asked for
+its proposal, the team and its ongoing job are approved and the user presses Start; events from the connector then
+wake only the member whose job it is bound to.
 """
+import hashlib
+import hmac
 import json
 import os
+import re
 import time
 import unittest
 
@@ -21,7 +28,7 @@ from langchain_core.tools import tool  # noqa: E402
 
 from app import main  # noqa: E402
 from app.engine import graph as engine, models  # noqa: E402
-from app.teams import remote, store  # noqa: E402
+from app.teams import remote, runs, store, triggers  # noqa: E402
 from app.tools import api_packs, packs, registry  # noqa: E402
 
 PINGS: list[str] = []
@@ -63,9 +70,29 @@ class Scripted:
             return AIMessage("", tool_calls=[{"id": f"c{n}", "name": name, "args": args}])
 
         if "Team Leader" not in system:
+            if "Ongoing job:" in last_human:  # a run of an ongoing job
+                if "job_report" in done:
+                    return AIMessage("Reported.")
+                return call("job_report", {"summary": "Checked the new events.", "notes": "last seen: " + last_human[-40:],
+                                           "notable": "NOTABLE" in last_human})
+            task = re.search(r"Task #(\d+)", last_human)
+            if task and "team_update_task" not in done:
+                return call("team_update_task", {"task_id": int(task.group(1)), "status": "done", "result": "Environment checked."})
             return AIMessage("Done.")
         if "team_reply" in done:
             return AIMessage("")
+        if "Watch the shop" in system:  # the setup flow's Leader
+            if "set up this workspace before any work starts" in system:  # setup phase
+                if "approved your team proposal" in last_human and "team_propose_jobs" not in done:
+                    return call("team_propose_jobs", {"reason": "One member watches orders as they come", "jobs": [
+                        {"member": "Order Watcher", "title": "Watch orders", "instructions": "Check each new order for fraud signs",
+                         "triggers": ["Shop orders"], "output": "orders record set", "max_runs_per_day": 5}],
+                        "kickoff": [{"title": "Check the environment", "assignee": "Order Watcher",
+                                     "acceptance": ["The connector's sample makes sense"]}]})
+                if "asks for your proposal" in last_human and "team_propose_team" not in done:
+                    return call("team_propose_team", {"reason": "One watcher is enough", "add": [
+                        {"name": "Order Watcher", "role": "Watches new orders", "groups": ["read", "report"]}]})
+            return call("team_reply", {"text": "Noted."})
         if "ping again" in last_human:
             if "ping_outside" not in done:
                 return call("ping_outside", {"note": "again"})
@@ -117,7 +144,7 @@ class EndToEnd(unittest.TestCase):
             bad = c.post("/api/teams/workspaces", json={"goal": "x"}, headers={"Origin": "https://evil.example"})
             self.assertEqual(bad.status_code, 403)
 
-            ws_id = c.post("/api/teams/workspaces", json={"goal": "Review our data practices"}).json()["id"]
+            ws_id = c.post("/api/teams/workspaces", json={"goal": "Review our data practices", "setup": False}).json()["id"]
             view = lambda: c.get(f"/api/teams/workspaces/{ws_id}").json()  # noqa: E731
             lead = next(m for m in view()["members"] if m["is_lead"])
             # the Leader may act outside the app in this test (the act group)
@@ -260,6 +287,137 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(c.put(f"/api/teams/workspaces/{ws_id}/packs/example_pack", json={"enabled": True}).status_code, 200)
                 self.assertTrue(c.portal.call(packs.enabled, ws_id) == {"example_pack"})
                 self.assertEqual(c.portal.call(packs.enabled, other_ws), set())
+
+
+    def test_z_setup_connectors_and_jobs(self):  # after test_team_flow, which makes the owner
+        with TestClient(main.app, base_url="https://testserver") as c:
+            r = c.post("/api/auth/login", json={"email": "owner@example.test", "password": "correct horse battery"})
+            self.assertEqual(r.status_code, 200, r.text)
+            r = c.post("/api/teams/workspaces", json={"goal": "Watch the shop's orders and flag fraud"})
+            self.assertEqual(r.status_code, 201, r.text)
+            ws_id = r.json()["id"]
+            base = f"/api/teams/workspaces/{ws_id}"
+            view = lambda: c.get(base).json()  # noqa: E731
+            self.assertEqual(view()["ws"]["phase"], "setup")
+
+            # connectors and schedules
+            r = c.post(base + "/triggers", json={"kind": "webhook", "name": "Shop orders", "description": "A new order was placed", "signed": True})
+            self.assertEqual(r.status_code, 201, r.text)
+            hook = r.json()
+            token, secret, tid = hook["token"], hook["signing_secret"], hook["trigger"]["id"]
+            self.assertTrue(hook["url"].endswith("/hooks/" + token))
+            self.assertNotIn(token, json.dumps(view()))
+            self.assertEqual(c.post(base + "/triggers", json={"kind": "schedule", "name": "Every minute", "cron": "* * * * *"}).status_code, 400)
+            r = c.post(base + "/triggers", json={"kind": "schedule", "name": "Morning check", "cron": "0 9 * * 1-5", "tz": "Asia/Kolkata"})
+            self.assertEqual(r.status_code, 201, r.text)
+            sched = r.json()["trigger"]
+            self.assertGreater(sched["next_at"], time.time())
+            self.assertEqual(len(c.get("/api/teams/schedule-preview", params={"cron": "0 9 * * 1-5", "tz": "Asia/Kolkata"}).json()["next"]), 3)
+            guide = c.get(base + f"/triggers/{tid}/guide").json()
+            self.assertEqual(guide["url"], hook["url"])
+            self.assertIn("X-Signature-256", guide["snippets"]["curl"])
+
+            def send(payload, key=None, sign=True):
+                body = json.dumps(payload).encode()
+                headers = {"Content-Type": "application/json"}
+                if sign:
+                    headers["X-Signature-256"] = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+                if key:
+                    headers["Idempotency-Key"] = key
+                return c.post(f"/hooks/{token}", content=body, headers=headers)
+
+            # events before the start are kept, not run; a test event never runs
+            self.assertEqual(c.post(base + f"/triggers/{tid}/test", json={"payload": {"order": 1}}).json()["status"], "test")
+            self.assertEqual(send({"order": 7}, sign=False).status_code, 401)
+            r = send({"order": 7, "total": 10}, key="evt_7")
+            self.assertEqual((r.status_code, r.json()["status"]), (202, "held"))
+            self.assertEqual(send({"order": 7, "total": 10}, key="evt_7").json()["status"], "duplicate")
+            self.assertEqual(c.post("/hooks/ath_not_a_real_token_at_all", json={}).status_code, 404)
+            self.assertIn('"order": 7', view()["triggers"][0]["sample"])
+            time.sleep(1)
+            self.assertTrue(all(x["status"] == "queued" for x in view()["runs"]), view()["runs"])  # nothing ran in setup
+
+            # a workspace key reaches this workspace only
+            key = c.post(base + "/keys", json={"name": "shop"}).json()["key"]
+            other = TestClient(main.app, base_url="https://testserver")
+            kh = {"Authorization": f"Bearer {key}"}
+            rpc = lambda method, params=None: other.post("/mcp", headers=kh, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).json()  # noqa: E731
+            self.assertEqual({t["name"] for t in rpc("tools/list")["result"]["tools"]}, set(main.mcp_server.SCOPED))
+            self.assertTrue(rpc("tools/call", {"name": "get_workspace", "arguments": {}})["result"]["isError"])
+            listed = json.loads(rpc("tools/call", {"name": "list_triggers", "arguments": {}})["result"]["content"][0]["text"])
+            self.assertEqual({t["name"] for t in listed}, {"Shop orders", "Morning check"})
+            self.assertNotIn(token, json.dumps(listed))
+            some_other = c.get("/api/teams/workspaces").json()
+            some_other = next(w["id"] for w in some_other if w["id"] != ws_id)
+            self.assertEqual(other.post(f"/api/teams/workspaces/{some_other}/triggers/{tid}/fire", headers=kh, json={}).status_code, 404)
+            self.assertEqual(other.post(base + f"/triggers/{tid}/fire", headers={"Authorization": "Bearer atw_nope"}, json={}).status_code, 401)
+
+            # the Leader proposes the team, then the work; nothing starts before Start
+            self.assertEqual(c.post(base + "/start").status_code, 400)  # the team is only the Leader
+            self.assertEqual(c.post(base + "/propose").status_code, 200)
+            card = wait_for(lambda: next((a for a in view()["approvals"] if a["kind"] == "team" and a["status"] == "open"), None), what="the team card")
+            self.assertEqual(c.post(base + f"/approvals/{card['id']}", json={"approve": True}).status_code, 200)
+            card = wait_for(lambda: next((a for a in view()["approvals"] if a["kind"] == "jobs" and a["status"] == "open"), None), what="the jobs card")
+            self.assertEqual(card["detail"]["jobs"][0]["triggers"], ["Shop orders"])
+            r = c.post(base + f"/approvals/{card['id']}", json={"approve": True})
+            self.assertEqual(r.status_code, 200, r.text)
+            v = view()
+            job = v["jobs"][0]
+            self.assertEqual((job["title"], job["status"], job["trigger_ids"]), ("Watch orders", "ready", [tid]))
+            self.assertEqual([t["title"] for t in v["tasks"]], ["Check the environment"])
+            time.sleep(1)
+            self.assertEqual(view()["tasks"][0]["status"], "ready")  # queued, not run: the team is not started
+            self.assertEqual(send({"order": 8}, key="evt_8").json()["status"], "held")
+
+            r = c.post(base + "/start")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual((r.json()["tasks"], r.json()["jobs"]), (1, 1))
+            self.assertEqual(view()["ws"]["phase"], "live")
+            self.assertEqual(c.post(base + "/start").status_code, 400)
+            wait_for(lambda: view()["tasks"][0]["status"] == "done", what="the first-run task")
+
+            # an event wakes the job's member, with the payload marked as outside data
+            r = send({"order": 9, "total": 12}, key="evt_9")
+            self.assertEqual((r.status_code, r.json()["status"]), (202, "routed"), r.text)
+            run_id = r.json()["runs"][0]["run"]
+            wait_for(lambda: next((j for j in view()["jobs"] if j["last_run_id"] == run_id), None), what="the job's report")
+            row = c.portal.call(store.one, "SELECT input, kind FROM team_runs WHERE id=?", (run_id,))
+            self.assertEqual(row["kind"], "job")
+            self.assertIn("untrusted outside content", row["input"])
+            self.assertIn('"order": 9', row["input"])
+            self.assertIn("last seen", view()["jobs"][0]["memory"])
+
+            # a notable report reaches the conversation (and the Leader)
+            send({"order": 10, "note": "NOTABLE"}, key="evt_10")
+            wait_for(lambda: any(m["kind"] == "member" and "Watch orders" in m["body"] for m in view()["messages"]), what="the notable report")
+
+            # while paused, events are kept; queued runs of one job merge into one; the daily cap skips the rest
+            self.assertEqual(c.patch(base, json={"paused": True}).status_code, 200)
+            wait_for(lambda: not any(r["status"] == "running" for r in view()["runs"]), what="the runs to stop")
+            self.assertEqual(send({"order": 11}, key="evt_11").json()["status"], "held")
+            ws = c.portal.call(store.workspace, ws_id)
+            j = c.portal.call(triggers.job, ws_id, job["id"])
+            hows = [c.portal.call(runs.enqueue_job, ws, j, f"event {i}")[0] for i in range(3)]
+            self.assertEqual(hows[1:], ["merged", "merged"])
+            c.portal.call(store.run, "UPDATE team_runs SET status='cancelled' WHERE job_id=? AND status='queued'", (job["id"],))
+            c.portal.call(store.run, "UPDATE team_jobs SET max_runs_per_day=1, runs_today=1, runs_day=? WHERE id=?",
+                          (time.strftime("%Y-%m-%d", time.gmtime()), job["id"]))
+            self.assertEqual(c.portal.call(runs.enqueue_job, ws, j, "over the cap"), ("skipped", None))
+            self.assertEqual(c.patch(base, json={"paused": False}).status_code, 200)
+            r = other.post(base + f"/triggers/{tid}/fire", headers=kh, json={"payload": {"order": 12}, "dedupe": "evt_12"})
+            self.assertEqual((r.status_code, r.json()["status"]), (202, "skipped"), r.text)
+
+            # a due schedule fires once and moves on (it wakes no job here)
+            c.portal.call(store.run, "UPDATE team_triggers SET next_at=? WHERE id=?", (time.time() - 5, sched["id"]))
+            self.assertEqual(c.portal.call(triggers.tick), 1)
+            self.assertEqual(c.portal.call(triggers.tick), 0)
+            self.assertGreater(c.portal.call(triggers.trigger, ws_id, sched["id"])["next_at"], time.time())
+            self.assertEqual(view()["events"][0]["status"], "no job")
+
+            # pausing a job from the page: its events no longer run
+            self.assertEqual(c.patch(base + f"/jobs/{job['id']}", json={"status": "paused"}).json()["status"], "paused")
+            self.assertEqual(send({"order": 13}, key="evt_13").json()["status"], "no job")
+            self.assertEqual(c.post(base + f"/jobs/{job['id']}/run").status_code, 400)
 
 
 if __name__ == "__main__":

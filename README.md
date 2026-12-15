@@ -31,6 +31,33 @@ mapper, a consent auditor), keeps a `findings` record set up to date, and a dash
 - **Actions**: every call of an `act` tool is logged on the workspace's Actions tab with its input, result and
   who approved it.
 - **Stop**: a workspace can be paused, which stops every run at once until you start it again.
+- **Ongoing jobs**: work that does not finish, such as monitoring, research kept current or reacting to events.
+  One member holds each job. Connectors and schedules wake only that member; you send no message. A job has a
+  daily run cap and keeps the member's notes from run to run. The Leader hears of a job only when a run reports
+  something notable or fails.
+
+## Setting up a workspace
+
+Nothing runs until you press **Start the team**. A new workspace opens on its Setup tab:
+
+1. **Goal**: a piece of work to finish, or something to keep doing.
+2. **Tools**: MCP servers, APIs and tool packs the team reaches out to. This step can be skipped.
+3. **Connectors**: do other systems call this workspace? If they do, each connector gets a secret address
+   (`POST /hooks/ath_…`). It can be signed with HMAC-SHA256, sent as `X-Signature-256: sha256=<hex>`.
+   - The page shows what the other system must set up, with curl, JavaScript and Python to copy, and a test
+     event.
+   - The last event received is kept as a sample, so the Leader can see its shape.
+   - Repeats with the same `Idempotency-Key` are ignored.
+   - Each connector takes up to 60 events a minute, 64 KB each.
+4. **Continuous runs**: schedules as cron lines in a time zone, at most every 5 minutes. The page previews the
+   next three times.
+5. **Team**: the Leader proposes the team, then the ongoing jobs and the first run. Both come as cards you edit
+   and approve. The first run may only check that the tools and connectors work, if that fits the goal. Then
+   Start.
+
+After the start, the **Jobs** tab lists the jobs, connectors, schedules, workspace keys and the latest events.
+Events that arrive before the start, while the workspace is stopped, or while a job is paused are kept and not
+run. Test events are never run.
 
 ## Run it
 
@@ -74,6 +101,9 @@ Headers are stored encrypted (`SECRET_KEY`) and never shown again, only their na
   "headers": { "Authorization": "Bearer <your API key>" } } } }
 ```
 
+A **workspace key** (`atw_…`, made on the Jobs tab or in the Connectors step) works for one workspace only.
+It gets `list_triggers`, `fire_trigger` and the read tools for that workspace, and nothing else.
+
 ## REST (same API key, or the page's session)
 
 ```
@@ -83,13 +113,16 @@ GET  /api/workspaces/{id}/records
 GET  /api/workspaces/{id}/records/{set}/rows?search=&where={"field":"value"}&limit=50&offset=0
 GET  /api/workspaces/{id}/records/{set}/rows/{row}/history
 GET  /api/workspaces/{id}/records/{set}/export.csv
+POST /api/teams/workspaces/{id}/triggers/{trigger}/fire   {"payload": {...}, "dedupe": "evt_1"}  (also a workspace key)
+POST /hooks/{secret}                                       a connector's own address, no key
 ```
 
 ## WhatsApp
 
 Set the `TWILIO_*` values and `PUBLIC_URL`, point the Twilio WhatsApp webhook at `PUBLIC_URL/api/remote/whatsapp`,
 and link your number from the page (Remote control). After that everything can be run from WhatsApp: message the
-Leader, answer cards (outside actions need a second *confirm*), start a workspace (`new: goal`), switch
+Leader, answer cards (outside actions need a second *confirm*), start a workspace (`new: goal`: the Leader
+proposes a team at once, and `start team` starts it once its cards are approved), switch
 (`workspaces`, `use 2`), pause and resume, `mode auto|manual`, the action rules (`rules`, `allow 2`, `ask 2`,
 `block 2`, `allow all`), `remote on|off` and `approvals on|off`. Send `help` for the list.
 

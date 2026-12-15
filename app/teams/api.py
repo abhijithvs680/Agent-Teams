@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from .. import auth, records, settings, vault
 from ..tools import api_packs, mcp_client, packs, registry
-from . import events, permissions, runs, store
+from . import events, permissions, runs, store, triggers
 
 log = logging.getLogger("agent_teams.api")
 
@@ -24,6 +24,9 @@ class CreateIn(BaseModel):
     goal: str = Field(default="", max_length=8000)
     mode: Literal["auto", "manual"] = "auto"  # changed later in the workspace's settings
     attachment_ids: list[str] = Field(default_factory=list, max_length=5)
+    # True: the setup steps come first (tools, connectors, schedules) and nothing runs until the user asks the
+    # Leader for its proposal and then starts the team. False: the Leader starts on the goal at once.
+    setup: bool = True
 
 
 class WorkspaceIn(BaseModel):
@@ -82,6 +85,8 @@ class DecideIn(BaseModel):
     add: list[MemberIn] | None = None  # a team card's members as the user edited them
     fields: list[dict] | None = None  # a record set card's fields as the user edited them
     name: str | None = Field(default=None, max_length=80)
+    jobs: list[dict] | None = None  # a jobs card's ongoing jobs as the user edited them
+    kickoff: list[dict] | None = None  # and its first-run tasks
 
 
 class PackIn(BaseModel):
@@ -151,7 +156,8 @@ async def start_workspace(ws: dict, by: str = "you") -> int:
 
 async def decide_card(ctx, ws: dict, a: dict, *, approve: bool | None = None, note: str = "",
                       answers: dict[str, str] | None = None, add: list[dict] | None = None, via: str = "",
-                      fields: list[dict] | None = None, name: str | None = None) -> str:
+                      fields: list[dict] | None = None, name: str | None = None, jobs: list[dict] | None = None,
+                      kickoff: list[dict] | None = None) -> str:
     """Answer an open card, from the page or from WhatsApp (`via`); returns what was done ("approved",
     "rejected" or "answered"). A card that does not take this answer raises store.Refused; resuming a member's
     conversation can raise HTTPException."""
@@ -179,15 +185,28 @@ async def decide_card(ctx, ws: dict, a: dict, *, approve: bool | None = None, no
         if await store.one("SELECT 1 AS x FROM record_sets WHERE workspace_id=? AND slug=? AND archived_at IS NULL",
                            (workspace_id, records.slugify(plan["name"]))):
             raise store.Refused(f"There is already a record set named {plan['name']!r}; change the name.")
+    if kind == "jobs" and approve:  # checked before the card closes: members and triggers must exist
+        work = await triggers.check_plan(ws, jobs if jobs is not None else d.get("jobs", []),
+                                         kickoff if kickoff is not None else d.get("kickoff", []))
     if not await store.close_approval(a["id"], "approved" if approve else "rejected", note,
                                       by=f"you via {via}" if via else "you"):
         raise store.Refused("This card was already answered.")
     note_text = f" Their note: {note}" if note.strip() else ""
     verdict = "approved" if approve else "rejected"
+    live = ws.get("phase", "live") == "live"
     if kind == "team":
         outcome = await _apply_team(ws, d, add) if approve else "nothing changed"
-        await runs.notify_lead(ws, f"The user {verdict} your team proposal: {outcome}.{note_text}"
-                               + (" Now plan the work as tasks for the team." if approve else ""))
+        nxt = (" Now plan the work as tasks for the team." if live else
+               " Now propose the ongoing jobs and the first run with team_propose_jobs if you have not; the team"
+               " starts when the user presses Start.")
+        await runs.notify_lead(ws, f"The user {verdict} your team proposal: {outcome}.{note_text}" + (nxt if approve else ""))
+    elif kind == "jobs":
+        if approve:
+            outcome = await triggers.apply_plan(ws, *work, by=a["requested_by"])
+            await runs.notify_lead(ws, f"The user approved the work: {outcome}.{note_text}"
+                                   + ("" if live else " It starts when the user presses Start; finish with team_reply."))
+        else:
+            await runs.notify_lead(ws, f"The user rejected the proposed work.{note_text}")
     elif kind == "context":
         await store.decide_context(workspace_id, d["part"], d["version"], approve)
         await runs.notify_lead(ws, f"The user {verdict} {d['part']} v{d['version']}.{note_text}")
@@ -220,15 +239,67 @@ async def decide_card(ctx, ws: dict, a: dict, *, approve: bool | None = None, no
 
 
 async def new_workspace(uid: int, goal: str, mode: str = "auto", files: list[dict] | None = None, *,
-                        named: str | None = None, via: str = "") -> tuple[dict, dict]:
-    """A workspace with its Leader, briefed with the goal; its title comes a moment later (through the stream)."""
-    ws = await store.create_workspace(uid, goal, mode)
+                        named: str | None = None, via: str = "", setup: bool = False) -> tuple[dict, dict]:
+    """A workspace with its Leader, briefed with the goal; its title comes a moment later (through the stream).
+    With `setup`, the Leader's run waits in the queue until the user asks for its proposal (propose)."""
+    ws = await store.create_workspace(uid, goal, mode, phase="setup" if setup else "live")
     lead = await store.add_member(ws, "Leader", "Team leader: plans, assigns and reports", HOOKS["default_profile"],
                                   permissions.LEAD_GROUPS, origin="workspace", is_lead=True)
     msg = await user_message(ws, lead, goal, files or [], via=via)
     asyncio.create_task(_name(ws, named or goal))
     runs.publish_ws(ws, "workspace")
     return ws, msg
+
+
+SETUP_DONE = ("The user finished setting up this workspace and asks for your proposal: the team, the ongoing jobs "
+              "and the first run (the setup is in your instructions). Nothing runs until they press Start.")
+
+
+async def propose(ws: dict, via: str = "") -> None:
+    """Setup is done: the Leader drafts the team, the ongoing jobs and the first run (it may be asked again)."""
+    if ws.get("phase", "live") == "live":
+        raise store.Refused("The team is already started; message the Leader to change it.")
+    again = ws["phase"] == "proposing"
+    await store.update_workspace(ws["id"], phase="proposing")
+    ws = {**ws, "phase": "proposing"}
+    await runs.enqueue(ws, await store.lead_ref(ws["id"]), "chat",
+                       ("The user changed the setup and asks for your proposal again. " if again else "") + SETUP_DONE)
+    line = await store.post(ws["id"], "you", "note", "You asked the Leader for its proposal"
+                            + (" again" if again else "") + (f" via {via}" if via else ""), None, touch=True)
+    runs.publish_ws(ws, "message", message=line)
+    await store.event(ws["id"], "workspace", "asked the Leader for its proposal", "you")
+    runs.publish_ws(ws, "workspace")
+    runs.poke()
+
+
+async def start_team(ws: dict, by: str = "you") -> dict:
+    """The user presses Start: the members' first-run tasks run, approved jobs become active, schedules count
+    from now. Refused while a team or jobs card is still open, or while the team is only the Leader."""
+    if ws.get("phase", "live") == "live":
+        raise store.Refused("The team is already started.")
+    waiting = await store.rows("SELECT kind FROM team_approvals WHERE workspace_id=? AND status='open' AND kind IN"
+                               " ('team', 'jobs')", (ws["id"],))
+    if waiting:
+        raise store.Refused("Answer the open " + " and ".join(sorted({"team" if w["kind"] == "team" else "work"
+                                                                     for w in waiting})) + " card first.")
+    if not [m for m in await store.members(ws["id"]) if not m["is_lead"]]:
+        raise store.Refused("The team is only the Leader so far: ask the Leader for a team, or add a member, first.")
+    await store.update_workspace(ws["id"], phase="live")
+    ws = {**ws, "phase": "live"}
+    jobs = await triggers.on_start(ws)
+    tasks = (await store.one("SELECT COUNT(*) AS n FROM team_tasks WHERE workspace_id=? AND status NOT IN ('done',"
+                             " 'cancelled')", (ws["id"],)))["n"]
+    await store.event(ws["id"], "workspace", "started the team", by)
+    line = await store.post(ws["id"], "you", "note", "You started the team"
+                            + (f": {tasks} first-run task{'s' if tasks != 1 else ''}" if tasks else "")
+                            + (f", {jobs} ongoing job{'s' if jobs != 1 else ''}" if jobs else ""), None, touch=True)
+    runs.publish_ws(ws, "message", message=line)
+    await runs.notify_lead(ws, f"The user started the team. {tasks} first-run task(s) start now; {jobs} ongoing job(s)"
+                               " are active and run when their connectors or schedules fire (you hear of notable"
+                               " reports and failures). Follow the first run and report to the user when it is checked.")
+    runs.publish_ws(ws, "workspace")
+    runs.poke()
+    return {"tasks": tasks, "jobs": jobs}
 
 
 def _named_from(files: list[dict]) -> str:
@@ -433,8 +504,9 @@ def make_router(hooks: dict) -> APIRouter:
     async def tools_changed(ws: dict, text: str) -> None:
         mcp_client.forget(ws["id"])
         await store.event(ws["id"], "tools", text, "you")
-        await runs.notify_lead(ws, f"The user changed the workspace's tools: {text}. Members with the read or act"
-                                   " group can use the tools of their groups.")
+        if ws.get("phase", "live") == "live":  # in setup the Leader reads the tools when asked for its proposal
+            await runs.notify_lead(ws, f"The user changed the workspace's tools: {text}. Members with the read or act"
+                                       " group can use the tools of their groups.")
         runs.publish_ws(ws, "workspace")
 
     def bad(e: Exception) -> HTTPException:
@@ -535,8 +607,28 @@ def make_router(hooks: dict) -> APIRouter:
         goal = body.goal.strip() or (files and FILES_ONLY)
         if not goal:
             raise HTTPException(422, "Describe the goal or attach a file.")
-        ws, msg = await new_workspace(ctx.uid, goal, body.mode, files, named=goal if body.goal.strip() else _named_from(files))
-        return {"id": ws["id"], "title": ws["title"], "message": msg}
+        ws, msg = await new_workspace(ctx.uid, goal, body.mode, files, named=goal if body.goal.strip() else _named_from(files),
+                                      setup=body.setup)
+        return {"id": ws["id"], "title": ws["title"], "phase": ws["phase"], "message": msg}
+
+    @r.post("/workspaces/{workspace_id}/propose")
+    async def ask_leader(workspace_id: str, request: Request):
+        """Setup is done: the Leader proposes the team, the ongoing jobs and the first run."""
+        _, ws = await mine(request, workspace_id)
+        try:
+            await propose(ws)
+        except store.Refused as e:
+            raise refused(e)
+        return {"ok": True}
+
+    @r.post("/workspaces/{workspace_id}/start")
+    async def start(workspace_id: str, request: Request):
+        """Start the team: nothing but the Leader's proposal runs before this."""
+        _, ws = await mine(request, workspace_id)
+        try:
+            return {"ok": True, **await start_team(ws)}
+        except store.Refused as e:
+            raise refused(e)
 
     async def attached(uid: int, ids: list[str]) -> list[dict]:
         return await hooks["files"](uid, ids) if ids else []
@@ -603,7 +695,7 @@ def make_router(hooks: dict) -> APIRouter:
             a = await store.approval(approval_id, workspace_id)
             await decide_card(ctx, ws, a, approve=body.approve, note=body.note, answers=body.answers,
                               add=[m.model_dump() for m in body.add] if body.add is not None else None,
-                              fields=body.fields, name=body.name)
+                              fields=body.fields, name=body.name, jobs=body.jobs, kickoff=body.kickoff)
         except store.Refused as e:
             raise HTTPException(409 if "already answered" in str(e) else 400, str(e))
         except HTTPException:
