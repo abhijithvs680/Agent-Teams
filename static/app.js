@@ -39,13 +39,13 @@
         if (signup) {
           f.querySelector('label').insertAdjacentHTML('beforebegin', '<label class="fld" data-signup-only><span>Your name</span><input class="t-in" name="name" autocomplete="name"></label>');
           f.password.closest('label').insertAdjacentHTML('afterend', '<small class="muted" data-signup-only>At least 10 characters.</small>');
-          f.name.focus();
+          f.querySelector('[name=name]').focus();
         } else { f.querySelectorAll('[data-signup-only]').forEach(n => n.remove()); f.email.focus(); }
       });
       f.querySelector('input').focus();
       f.onsubmit = async (e) => {
         e.preventDefault(); err.hidden = true;
-        const body = { email: f.email.value.trim(), password: f.password.value, name: f.name?.value.trim() || '' };
+        const body = { email: f.email.value.trim(), password: f.password.value, name: f.querySelector('[name=name]')?.value.trim() || '' };
         try {
           await post(mode === 'setup' ? '/auth/setup' : signup ? '/auth/signup' : '/auth/login', body);
           back.remove(); done();
