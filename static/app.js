@@ -20,15 +20,27 @@
         ${mode === 'setup' ? '<small class="muted">At least 10 characters.</small>' : ''}
         <div class="err" role="alert" hidden></div>
         <button class="btn primary" type="submit">${mode === 'setup' ? 'Create account' : 'Sign in'}</button>
-        ${mode === 'login' && state.signup_open ? '<button type="button" class="linkish" data-signup>New here? Create an account</button>' : ''}
+        ${mode === 'login' && state.signup_open ? '<div class="auth-switch"><span class="muted" data-switch-text>New here?</span> <button type="button" class="linkish" data-signup>Create an account</button></div>' : ''}
       </form></div>`);
       document.body.append(back);
       const f = back.querySelector('form'), err = back.querySelector('.err');
       let signup = false;
-      back.querySelector('[data-signup]')?.addEventListener('click', (e) => {
-        signup = true; e.target.remove(); f.querySelector('h2').textContent = 'Create an account';
-        f.querySelector('[type=submit]').textContent = 'Create account';
-        f.querySelector('label').insertAdjacentHTML('beforebegin', '<label class="fld"><span>Your name</span><input class="t-in" name="name" autocomplete="name"></label>');
+      const domains = (state.signup_domains || []).map(d => '@' + d).join(' or ');
+      const intro = f.querySelector('p'), introText = intro.textContent;
+      back.querySelector('[data-signup]')?.addEventListener('click', (e) => {  // switches between signing in and registering
+        signup = !signup; err.hidden = true;
+        f.querySelector('h2').textContent = signup ? 'Create an account' : 'Sign in';
+        intro.textContent = signup ? (domains ? `Use your ${domains} email address.` : 'Make your account to start your own workspaces.') : introText;
+        f.querySelector('[type=submit]').textContent = signup ? 'Create account' : 'Sign in';
+        f.email.placeholder = signup && state.signup_domains?.length ? 'you@' + state.signup_domains[0] : '';
+        f.password.autocomplete = signup ? 'new-password' : 'current-password';
+        f.querySelector('[data-switch-text]').textContent = signup ? 'Have an account?' : 'New here?';
+        e.target.textContent = signup ? 'Sign in' : 'Create an account';
+        if (signup) {
+          f.querySelector('label').insertAdjacentHTML('beforebegin', '<label class="fld" data-signup-only><span>Your name</span><input class="t-in" name="name" autocomplete="name"></label>');
+          f.password.closest('label').insertAdjacentHTML('afterend', '<small class="muted" data-signup-only>At least 10 characters.</small>');
+          f.name.focus();
+        } else { f.querySelectorAll('[data-signup-only]').forEach(n => n.remove()); f.email.focus(); }
       });
       f.querySelector('input').focus();
       f.onsubmit = async (e) => {

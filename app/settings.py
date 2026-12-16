@@ -38,6 +38,8 @@ COOKIE_NAME = "at_session"
 COOKIE_SECURE = flag("COOKIE_SECURE", True)  # set false only for plain-http local use
 SESSION_DAYS = int(number("SESSION_DAYS", 30))
 SIGNUP_OPEN = flag("SIGNUP_OPEN", False)  # after the first (owner) account, only the owner adds people
+# With sign-up open, only addresses at these domains (or their subdomains) may register; empty means any address
+SIGNUP_DOMAINS = [d.strip().lower().lstrip("@.") for d in env("SIGNUP_DOMAINS").split(",") if d.strip().lstrip("@.")]
 
 # Encryption of stored secrets (MCP server headers and env, the Twilio token): a Fernet key, or any long random
 # text (it is turned into one). Without it those secrets cannot be stored, and the settings screen says so.

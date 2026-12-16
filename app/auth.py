@@ -100,6 +100,15 @@ def password_problem(password: str) -> str | None:
     return None
 
 
+def signup_allowed(email: str, domains: list[str]) -> bool:
+    """Whether an address may register: any address when no domains are set, else one at a listed domain or a
+    subdomain of one (a@vizru.com and a@in.vizru.com for vizru.com, not a@notvizru.com)."""
+    if not domains:
+        return True
+    host = email.strip().lower().rpartition("@")[2]
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
 EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
 
 
@@ -242,6 +251,7 @@ def make_router() -> APIRouter:
         who = await from_request(request)
         anyone = await _one("SELECT 1 AS x FROM users LIMIT 1")
         return {"signed_in": bool(who), "needs_owner": not anyone, "signup_open": settings.SIGNUP_OPEN,
+                "signup_domains": settings.SIGNUP_DOMAINS if settings.SIGNUP_OPEN else [],
                 "app": settings.APP_NAME}
 
     async def _create(email: str, password: str, name: str, role: str) -> dict:
@@ -274,6 +284,8 @@ def make_router() -> APIRouter:
     async def signup(body: SetupIn, request: Request, response: Response):
         if not settings.SIGNUP_OPEN:
             raise HTTPException(403, "Ask the owner to add you.")
+        if not signup_allowed(body.email, settings.SIGNUP_DOMAINS):
+            raise HTTPException(403, "Registration is open to vizru members only.")
         row = await _create(body.email, body.password, body.name, "member")
         await _start_session(response, request, row["id"])
         return {"ok": True}

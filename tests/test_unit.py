@@ -12,7 +12,7 @@ import hmac  # noqa: E402
 import json  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 
-from app import mcp_server, records, vault  # noqa: E402
+from app import auth, mcp_server, records, vault  # noqa: E402
 from app.teams import store, triggers  # noqa: E402
 from app.tools import api_packs, mcp_client, registry, web  # noqa: E402
 
@@ -60,6 +60,18 @@ class RecordRules(unittest.TestCase):
     def test_csv_cells_cannot_be_formulas(self):
         self.assertEqual(records._csv("=HYPERLINK(1)"), "'=HYPERLINK(1)")
         self.assertEqual(records._csv("plain"), "plain")
+
+
+class SignupDomains(unittest.TestCase):
+    def test_only_listed_domains_and_their_subdomains(self):
+        ok = auth.signup_allowed
+        self.assertTrue(ok("a@vizru.com", ["vizru.com"]))
+        self.assertTrue(ok(" A@Vizru.COM ", ["vizru.com"]))
+        self.assertTrue(ok("a@in.vizru.com", ["vizru.com"]))
+        self.assertFalse(ok("a@notvizru.com", ["vizru.com"]))
+        self.assertFalse(ok("a@vizru.com.evil.io", ["vizru.com"]))
+        self.assertFalse(ok("a@gmail.com", ["vizru.com"]))
+        self.assertTrue(ok("a@gmail.com", []))
 
 
 class Secrets(unittest.TestCase):
