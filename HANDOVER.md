@@ -15,7 +15,7 @@ Other apps read them through this app's REST API or its own MCP server.
 - Remotes (push to both when asked):
   - `origin` is https://github.com/abhijithvs680/Agent-Teams.git
   - `gitlab` is git@gitlab-tunnel.vizru.com:abhijith/agent-teams.git
-- Running stack: `docker compose up -d --build` in the repo. The app is at http://localhost:8090 with its own
+- Running stack: `docker compose up -d --build` in the repo. The app is at http://localhost:7845 with its own
   Postgres (service `db`). The image's working directory is `/srv`, not `/app`.
 - `.env` (git-ignored) holds the real settings. Read key names only and never print values.
 - `private/` (git-ignored) holds a test login for a throwaway UI instance. It is not needed.

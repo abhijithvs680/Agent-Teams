@@ -8,7 +8,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql://teams:teams@db:5432/teams}
       DB_SCHEMA: ${DB_SCHEMA:-agent_teams}
     ports:
-      - "${PORT:-8090}:8080"
+      - "${PORT:-7845}:8080"
     volumes:
       - data:/data
       - ./tool_packs:/srv/tool_packs:ro

@@ -66,7 +66,7 @@ copy .env.example .env   # then set OPENAI_COMPAT_BASE_URL/_API_KEY (Salient 2.0
 docker compose up -d --build
 ```
 
-Open http://localhost:8090. The first account you create is the owner. Postgres runs in the compose stack; set
+Open http://localhost:7845. The first account you create is the owner. Postgres runs in the compose stack; set
 `DATABASE_URL` to use another one (the app keeps its tables in the `agent_teams` schema).
 
 ## A workspace's tools
