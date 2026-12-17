@@ -112,10 +112,14 @@
   .math:has(.katex) { font-family: inherit; font-size: inherit; }
   /* A long conversation: messages off screen are not laid out or painted, so a streaming reply does not make the
      browser lay out hundreds of messages on every update (that stalled scrolling). Each keeps its last drawn size. */
-  #feed > *, #tConv > * { content-visibility: auto; contain-intrinsic-size: auto 160px; }
+  /* Only a member's session (#feed), which can run to hundreds of messages. A workspace conversation (#tConv) shows
+     about 60 at a time and is redrawn on every live update: each redrawn row started at the 160px guess and took its
+     real size (a status line is 20-30px, a reply with a table 700px) only as it came into view, so the page jumped
+     while scrolling up past the views. */
+  #feed > * { content-visibility: auto; contain-intrinsic-size: auto 160px; }
   /* ...except a message with a view (a diagram, a dashboard): it is far taller than any guess, so laying it out only
      as it came into view made the conversation jump while scrolling up past it. Views are few; they keep their size. */
-  #feed > :has(.genui-slot, .genui-view, .genui-wait), #tConv > :has(.genui-slot, .genui-view, .genui-wait) { content-visibility: visible; contain-intrinsic-size: none; }
+  #feed > :has(.genui-slot, .genui-view, .genui-wait) { content-visibility: visible; contain-intrinsic-size: none; }
   /* outline: tick marks at the left edge; the list opens on pointing or focus */
   .ol-host { position: relative; }
   .ol { position: absolute; left: 0; top: 50%; transform: translateY(-50%); z-index: 30; padding: 10px 6px; }
